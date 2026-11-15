@@ -40,12 +40,18 @@ Resolution order, first hit wins:
 4. CDP — read `localStorage['token']` from a Discord page on `127.0.0.1:9222`
 
 With 1-3 the browser is never touched; the CLI works headless. Only step 4 needs a
-Chromium running with remote debugging.
+Chromium running with remote debugging — and if none is running, `dc` **launches one
+itself** (dedicated profile, `--remote-debugging-port=9222`, opening the Discord channel),
+then reads the token. No shortcut, no manual step; log in once in that window and the
+profile remembers it.
 
 ```bash
 # ~/.env
 DISCORD_TOKEN=your-user-token
 ```
+
+Override the binary or profile dir with `DC_BROWSER` / `DC_BROWSER_PROFILE` if the
+defaults (Helium, Chrome, Edge) don't fit.
 
 The token is read once, held in the daemon's memory, and never written, logged, or
 echoed on errors.
