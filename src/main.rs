@@ -256,6 +256,68 @@ fn resolve_token(a: &Args) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// True when something answers CDP on this base url.
+fn cdp_alive(base: &str) -> bool {
+    ureq::get(&format!("{base}/json/version"))
+        .timeout(Duration::from_millis(600))
+        .call()
+        .is_ok()
+}
+
+/// Bring up a dedicated Chromium with remote debugging when no token is configured.
+/// The profile dir is shared with the manual setup, so a browser login persists.
+fn launch_debug_browser() -> bool {
+    let profile = std::env::var("DC_BROWSER_PROFILE")
+        .unwrap_or_else(|_| r"C:\HermesBrowserAgent".to_string());
+    let candidates = [
+        r"C:\Users\Spheraz\AppData\Local\imput\Helium\Application\chrome.exe".to_string(),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
+        "chrome".to_string(),
+        "chromium".to_string(),
+        "google-chrome".to_string(),
+    ];
+    let binary = std::env::var("DC_BROWSER").ok().or_else(|| {
+        candidates
+            .into_iter()
+            .find(|c| std::path::Path::new(c).exists())
+    });
+    let Some(bin) = binary else {
+        return false;
+    };
+    Command::new(bin)
+        .args([
+            "--remote-debugging-port=9222",
+            &format!("--user-data-dir={profile}"),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "https://discord.com/channels/@me",
+        ])
+        .spawn()
+        .is_ok()
+}
+
+/// Token from env/.env if present, else from CDP, launching the browser once if needed.
+fn acquire_token(a: &Args, allow_launch: bool) -> Result<(String, bool), String> {
+    if let Some(t) = resolve_token(a) {
+        return Ok((t, false));
+    }
+    if let Ok(t) = token_from_cdp(&a.cdp) {
+        return Ok((t, true));
+    }
+    if allow_launch && !cdp_alive(&a.cdp) && launch_debug_browser() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Ok(t) = token_from_cdp(&a.cdp) {
+                return Ok((t, true));
+            }
+        }
+        return Err("launched the debug browser but no token appeared - log in there once".into());
+    }
+    Err("no token: set DISCORD_TOKEN (env or .env), or start a Chromium with --remote-debugging-port=9222".into())
+}
+
 fn token_from_cdp(base: &str) -> Result<String, String> {
     let body = ureq::get(&format!("{base}/json/list"))
         .timeout(Duration::from_secs(2))
@@ -728,14 +790,13 @@ fn serve(argv: Vec<String>) {
     // Token is optional at startup: env first, then the debug browser. A request that
     // carries its own token upgrades the daemon, and a missing token is only an error
     // when a command actually needs it.
-    let mut from_cdp = false;
-    let mut tok = resolve_token(&a);
-    if tok.is_none() {
-        if let Ok(t) = token_from_cdp(&a.cdp) {
-            tok = Some(t);
-            from_cdp = true;
+    let (tok, from_cdp) = match acquire_token(&a, true) {
+        Ok((t, cdp)) => (Some(t), cdp),
+        Err(e) => {
+            eprintln!("dc serve: {e}");
+            (None, false)
         }
-    }
+    };
     let mut st = State::new(
         Ctx::new(tok.unwrap_or_default(), a.cdp.clone()),
         Duration::from_secs(30),
@@ -932,19 +993,12 @@ fn main() {
         }
     }
 
-    let mut from_cdp = false;
-    let tok = match resolve_token(&a) {
-        Some(t) => t,
-        None => match token_from_cdp(&a.cdp) {
-            Ok(t) => {
-                from_cdp = true;
-                t
-            }
-            Err(e) => {
-                eprintln!("dc: {e}");
-                std::process::exit(1);
-            }
-        },
+    let (tok, from_cdp) = match acquire_token(&a, true) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("dc: {e}");
+            std::process::exit(1);
+        }
     };
     let mut st = State::new(Ctx::new(tok, a.cdp.clone()), Duration::from_secs(30));
     st.ctx.from_cdp = from_cdp;
