@@ -1,0 +1,958 @@
+// dc — low-profile Discord CLI for agents.
+//
+// Architecture: `dc <cmd>` is a thin client. If a warm daemon is listening on the
+// loopback port it forwards the argv there and prints the reply; the daemon holds the
+// token (read once from the debug browser over CDP) and a keep-alive HTTP agent, so a
+// command costs one loopback hop plus one warm HTTPS request instead of process start
+// + token fetch + TLS handshake.
+//
+//   dc serve            run the daemon (spawned automatically when missing)
+//   dc <cmd> ...        same command surface as before
+//
+// Token: --token, then $DISCORD_TOKEN, then CDP (localStorage['token'] on 127.0.0.1:9222).
+// Held in memory only; never printed, never written.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const API: &str = "https://discord.com/api/v9";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+const CDP: &str = "http://127.0.0.1:9222";
+const PORT: u16 = 8790;
+const IDLE_SECS: u64 = 600;
+
+// ----------------------------------------------------------------------- args
+#[derive(Clone)]
+struct Args {
+    cmd: String,
+    rest: Vec<String>,
+    json: bool,
+    token: Option<String>,
+    cdp: String,
+    n: usize,
+    width: usize,
+    since: Option<String>,
+    dry_run: bool,
+    fresh: bool,
+    listen: u16,
+    idle: u64,
+}
+
+fn parse_args(argv: Vec<String>) -> Args {
+    let mut a = Args {
+        cmd: String::new(),
+        rest: Vec::new(),
+        json: false,
+        token: None,
+        cdp: CDP.to_string(),
+        n: 10,
+        width: 80,
+        since: None,
+        dry_run: false,
+        fresh: false,
+        listen: PORT,
+        idle: IDLE_SECS,
+    };
+    let mut it = argv.into_iter().peekable();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => a.json = true,
+            "--dry-run" => a.dry_run = true,
+            "--fresh" => a.fresh = true,
+            "--token" => a.token = it.next(),
+            "--cdp" => a.cdp = it.next().unwrap_or_else(|| CDP.to_string()),
+            "--since" => a.since = it.next(),
+            "--listen" => a.listen = it.next().and_then(|v| v.parse().ok()).unwrap_or(PORT),
+            "--idle" => a.idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(IDLE_SECS),
+            "-n" => a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
+            "--width" => a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80),
+            s if s.starts_with('-') => {
+                eprintln!("dc: unknown flag {s}");
+                std::process::exit(2);
+            }
+            s => {
+                if a.cmd.is_empty() {
+                    a.cmd = s.to_string();
+                } else {
+                    a.rest.push(s.to_string());
+                }
+            }
+        }
+    }
+    a
+}
+
+// ------------------------------------------------------------------ websocket
+/// Minimal client-side websocket for CDP: text frames only, ws:// only.
+struct Ws {
+    sock: TcpStream,
+}
+
+impl Ws {
+    fn connect(url: &str) -> Result<Ws, String> {
+        let rest = url
+            .strip_prefix("ws://")
+            .ok_or("only ws:// supported for CDP")?;
+        let (host_port, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
+            None => (host_port.to_string(), 80),
+        };
+        let mut sock = TcpStream::connect((host.as_str(), port))
+            .map_err(|e| format!("ws connect {host}:{port}: {e}"))?;
+        sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes())
+            .map_err(|e| format!("ws handshake write: {e}"))?;
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).map_err(|e| format!("ws read: {e}"))?;
+            if n == 0 {
+                return Err("ws closed during handshake".into());
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        if !String::from_utf8_lossy(&head).contains(" 101 ") {
+            return Err(format!(
+                "ws handshake rejected: {}",
+                String::from_utf8_lossy(&head).lines().next().unwrap_or("")
+            ));
+        }
+        Ok(Ws { sock })
+    }
+
+    fn send_text(&mut self, payload: &[u8]) -> Result<(), String> {
+        let n = payload.len();
+        let mut frame = vec![0x81u8];
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        if n < 126 {
+            frame.push(0x80 | n as u8);
+        } else if n < 65536 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(n as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.sock
+            .write_all(&frame)
+            .map_err(|e| format!("ws write: {e}"))
+    }
+
+    fn read_frame(&mut self) -> Result<(u8, Vec<u8>), String> {
+        let mut b = [0u8; 2];
+        self.sock
+            .read_exact(&mut b)
+            .map_err(|e| format!("ws read: {e}"))?;
+        let opcode = b[0] & 0x0f;
+        let mut len = (b[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut e = [0u8; 2];
+            self.sock.read_exact(&mut e).map_err(|x| x.to_string())?;
+            len = u16::from_be_bytes(e) as u64;
+        } else if len == 127 {
+            let mut e = [0u8; 8];
+            self.sock.read_exact(&mut e).map_err(|x| x.to_string())?;
+            len = u64::from_be_bytes(e);
+        }
+        let mut data = vec![0u8; len as usize];
+        self.sock
+            .read_exact(&mut data)
+            .map_err(|e| format!("ws payload: {e}"))?;
+        Ok((opcode, data))
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let payload = serde_json::to_vec(&json!({"id": 1, "method": method, "params": params}))
+            .map_err(|e| format!("cdp encode: {e}"))?;
+        self.send_text(&payload)?;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            let (op, data) = self.read_frame()?;
+            match op {
+                0x8 => return Err("ws closed by peer".into()),
+                0x9 => continue,
+                0x1 => {
+                    let msg: Value =
+                        serde_json::from_slice(&data).map_err(|e| format!("cdp json: {e}"))?;
+                    if msg.get("id").and_then(Value::as_i64) == Some(1) {
+                        if let Some(err) = msg.get("error") {
+                            return Err(format!("cdp error: {err}"));
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                _ => continue,
+            }
+        }
+        Err(format!("cdp timeout on {method}"))
+    }
+}
+
+/// Minimal .env reader: `KEY=value`, `export KEY=value`, quotes optional.
+fn dotenv_lookup(key: &str) -> Option<String> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(".env"));
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        paths.push(std::path::Path::new(&home).join(".env"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join(".env"));
+        }
+    }
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            if k.trim() != key {
+                continue;
+            }
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| v.strip_prefix("'").and_then(|x| x.strip_suffix("'")))
+                .unwrap_or(v);
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// --token, then DISCORD_TOKEN, then any .env, then the debug browser.
+fn resolve_token(a: &Args) -> Option<String> {
+    a.token
+        .clone()
+        .or_else(|| std::env::var("DISCORD_TOKEN").ok())
+        .or_else(|| dotenv_lookup("DISCORD_TOKEN"))
+        .filter(|t| !t.is_empty())
+}
+
+fn token_from_cdp(base: &str) -> Result<String, String> {
+    let body = ureq::get(&format!("{base}/json/list"))
+        .timeout(Duration::from_secs(2))
+        .call()
+        .map_err(|e| format!("cdp list: {e}"))?
+        .into_string()
+        .map_err(|e| format!("cdp list body: {e}"))?;
+    let targets: Value = serde_json::from_str(&body).map_err(|e| format!("cdp list json: {e}"))?;
+    let ws_url = targets
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|t| {
+                t.get("type").and_then(Value::as_str) == Some("page")
+                    && t.get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .contains("discord.com")
+            })
+        })
+        .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
+        .ok_or("no discord page on the debug browser — is it running?")?;
+
+    let mut ws = Ws::connect(ws_url)?;
+    let res = ws.call(
+        "DOMStorage.getDOMStorageItems",
+        json!({"storageId": {"securityOrigin": "https://discord.com", "isLocalStorage": true}}),
+    )?;
+    let raw = res
+        .get("entries")
+        .and_then(Value::as_array)
+        .and_then(|e| {
+            e.iter()
+                .find(|pair| pair.get(0).and_then(Value::as_str) == Some("token"))
+        })
+        .and_then(|pair| pair.get(1).and_then(Value::as_str))
+        .ok_or("no token in that page's localStorage — log in first")?;
+
+    let tok = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string());
+    Ok(tok)
+}
+
+// ----------------------------------------------------------------------- REST
+const AUTH_REJECTED: &str = "auth rejected";
+
+fn api(
+    agent: &ureq::Agent,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    tok: &str,
+) -> Result<Value, String> {
+    for attempt in 0..3 {
+        let req = agent
+            .request(method, &format!("{API}{path}"))
+            .set("Authorization", tok)
+            .set("Accept", "application/json");
+        let resp = if let Some(b) = body.clone() {
+            req.set("Content-Type", "application/json").send_json(b)
+        } else {
+            req.call()
+        };
+        match resp {
+            Ok(r) => {
+                let text = r.into_string().map_err(|e| format!("body: {e}"))?;
+                if text.is_empty() {
+                    return Ok(Value::Null);
+                }
+                return serde_json::from_str(&text).map_err(|e| format!("json: {e}"));
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let text = r.into_string().unwrap_or_default();
+                if code == 429 {
+                    let wait = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
+                        .unwrap_or(1.0)
+                        .min(10.0);
+                    std::thread::sleep(Duration::from_secs_f64(wait + 0.2));
+                    if attempt == 2 {
+                        return Err("rate limited — gave up".into());
+                    }
+                    continue;
+                }
+                if code == 401 || code == 403 {
+                    return Err(format!(
+                        "{AUTH_REJECTED} ({code}) — token invalid or expired: check DISCORD_TOKEN, or log in again in the debug browser"
+                    ));
+                }
+                return Err(format!(
+                    "http {code} on {method} {path}: {}",
+                    &text[..text.len().min(200)]
+                ));
+            }
+            Err(e) => {
+                if attempt == 2 {
+                    return Err(format!("network: {e}"));
+                }
+                std::thread::sleep(Duration::from_millis(700));
+            }
+        }
+    }
+    Err("request failed".into())
+}
+
+// ------------------------------------------------------------------- helpers
+struct Ctx {
+    agent: ureq::Agent,
+    tok: String,
+    cdp: String,
+    /// true only when `tok` came from the debug browser, so a 401 can be retried
+    /// with a freshly read token instead of failing the user's own token
+    from_cdp: bool,
+}
+
+impl Ctx {
+    fn new(tok: String, cdp: String) -> Ctx {
+        Ctx {
+            agent: ureq::AgentBuilder::new()
+                .user_agent(UA)
+                .timeout_connect(Duration::from_secs(5))
+                .timeout(Duration::from_secs(20))
+                .build(),
+            tok,
+            cdp,
+            from_cdp: false,
+        }
+    }
+
+    /// One retry with a freshly read token when Discord rejects the cached one.
+    fn reauth(&mut self) -> Result<(), String> {
+        self.tok = token_from_cdp(&self.cdp)?;
+        self.from_cdp = true;
+        Ok(())
+    }
+
+    fn call(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        let tok = self.tok.clone();
+        match api(&self.agent, method, path, body.clone(), &tok) {
+            Err(e) if e.starts_with(AUTH_REJECTED) && self.from_cdp => {
+                self.reauth()?;
+                let tok = self.tok.clone();
+                api(&self.agent, method, path, body, &tok)
+            }
+            other => other,
+        }
+    }
+}
+
+fn short(s: &str, n: usize) -> String {
+    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= n {
+        one_line
+    } else {
+        let t: String = one_line.chars().take(n.saturating_sub(1)).collect();
+        format!("{t}~")
+    }
+}
+
+fn chan_label(c: &Value) -> String {
+    if let Some(name) = c.get("name").and_then(Value::as_str) {
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    let recs: Vec<String> = c
+        .get("recipients")
+        .and_then(Value::as_array)
+        .map(|rs| {
+            rs.iter()
+                .map(|r| {
+                    r.get("global_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| r.get("username").and_then(Value::as_str))
+                        .unwrap_or("?")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if recs.is_empty() {
+        return c
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+    }
+    let head: Vec<String> = recs.iter().take(3).cloned().collect();
+    let mut s = head.join(", ");
+    if recs.len() > 3 {
+        s.push_str("...");
+    }
+    s
+}
+
+fn author(m: &Value) -> String {
+    m.get("author")
+        .and_then(|a| {
+            a.get("global_name")
+                .and_then(Value::as_str)
+                .or_else(|| a.get("username").and_then(Value::as_str))
+        })
+        .unwrap_or("?")
+        .to_string()
+}
+
+fn id_of(v: &Value) -> String {
+    v.get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn need(a: &Args, i: usize) -> Result<&str, String> {
+    a.rest
+        .get(i)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("missing argument {}", i + 1))
+}
+
+fn resolve_channel(c: &mut Ctx, arg: &str) -> Result<String, String> {
+    if arg.len() >= 15 && arg.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(arg.to_string());
+    }
+    let chans = c.call("GET", "/users/@me/channels", None)?;
+    let list = chans.as_array().cloned().unwrap_or_default();
+    if arg.is_empty() || arg.eq_ignore_ascii_case("me") || arg == "@me" {
+        return list
+            .first()
+            .and_then(|c| c.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .ok_or_else(|| "no DM channels".to_string());
+    }
+    let needle = arg.to_lowercase();
+    if let Some(c) = list
+        .iter()
+        .find(|c| chan_label(c).to_lowercase().contains(&needle))
+    {
+        return Ok(c
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string());
+    }
+    Err(format!("no DM matching {arg:?} (try: dc dms)"))
+}
+
+// ------------------------------------------------------------------ commands
+struct State {
+    ctx: Ctx,
+    /// channel id -> (messages oldest-first, when fetched)
+    cache: std::collections::HashMap<String, (Vec<Value>, Instant)>,
+    ttl: Duration,
+}
+
+impl State {
+    fn new(ctx: Ctx, ttl: Duration) -> State {
+        State {
+            ctx,
+            cache: std::collections::HashMap::new(),
+            ttl,
+        }
+    }
+}
+
+impl State {
+    /// Recent messages for a channel, served from the daemon cache when it is fresh.
+    fn messages(&mut self, ch: &str, limit: usize, fresh: bool) -> Result<Vec<Value>, String> {
+        if !fresh {
+            if let Some((ref msgs, at)) = self.cache.get(ch) {
+                if at.elapsed() < self.ttl && msgs.len() >= limit {
+                    return Ok(msgs.clone());
+                }
+            }
+        }
+        let want = limit.clamp(20, 100);
+        let msgs = self.ctx.call(
+            "GET",
+            &format!("/channels/{ch}/messages?limit={want}"),
+            None,
+        )?;
+        let mut list = msgs.as_array().cloned().unwrap_or_default();
+        list.reverse();
+        if list.len() > 100 {
+            list = list.split_off(list.len() - 100);
+        }
+        self.cache
+            .insert(ch.to_string(), (list.clone(), Instant::now()));
+        Ok(list)
+    }
+}
+
+fn execute(a: &Args, st: &mut State) -> Result<String, String> {
+    let mut out: Vec<String> = Vec::new();
+    match a.cmd.as_str() {
+        "me" => {
+            let u = st.ctx.call("GET", "/users/@me", None)?;
+            if a.json {
+                out.push(
+                    json!({"id": id_of(&u), "username": u.get("username"), "global_name": u.get("global_name")})
+                        .to_string(),
+                );
+            } else {
+                out.push(format!(
+                    "{} ({})",
+                    u.get("username").and_then(Value::as_str).unwrap_or("?"),
+                    id_of(&u)
+                ));
+            }
+        }
+        "dms" => {
+            let chans = st.ctx.call("GET", "/users/@me/channels", None)?;
+            let list = chans.as_array().cloned().unwrap_or_default();
+            if a.json {
+                let rows: Vec<Value> = list
+                    .iter()
+                    .map(|c| json!({"id": id_of(c), "name": chan_label(c), "type": c.get("type")}))
+                    .collect();
+                out.push(Value::Array(rows).to_string());
+            } else {
+                for c in list.iter().take(a.n) {
+                    out.push(format!("{}  {}", id_of(c), chan_label(c)));
+                }
+            }
+        }
+        "read" | "poll" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let limit = if a.cmd == "read" {
+                a.n.clamp(1, 100)
+            } else {
+                100
+            };
+            let mut list = st.messages(&ch, limit, a.fresh)?;
+            if let Some(since) = &a.since {
+                let floor: u128 = since.parse().unwrap_or(0);
+                list.retain(|m| id_of(m).parse::<u128>().unwrap_or(0) > floor);
+            }
+            if a.json {
+                let rows: Vec<Value> = list
+                    .iter()
+                    .map(|m| {
+                        json!({"id": id_of(m), "author": author(m), "content": m.get("content"),
+                               "quoted": m.get("referenced_message").and_then(|q| q.get("id"))})
+                    })
+                    .collect();
+                out.push(Value::Array(rows).to_string());
+            } else {
+                for m in &list {
+                    let q = if m.get("referenced_message").is_some() {
+                        " (quoted)"
+                    } else {
+                        ""
+                    };
+                    out.push(format!(
+                        "{} {}: {}{}",
+                        id_of(m),
+                        author(m),
+                        short(
+                            m.get("content").and_then(Value::as_str).unwrap_or(""),
+                            a.width
+                        ),
+                        q
+                    ));
+                }
+            }
+        }
+        "find" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let needle = need(a, 1)?.to_lowercase();
+            let list = st.messages(&ch, 100, a.fresh)?;
+            match list.iter().find(|m| {
+                m.get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+            }) {
+                Some(m) => {
+                    if a.json {
+                        out.push(
+                            json!({"id": id_of(m), "author": author(m), "content": m.get("content")})
+                                .to_string(),
+                        );
+                    } else {
+                        out.push(format!(
+                            "{} {}",
+                            id_of(m),
+                            short(m.get("content").and_then(Value::as_str).unwrap_or(""), 70)
+                        ));
+                    }
+                }
+                None => return Err(format!("no message containing {needle:?} in last 100")),
+            }
+        }
+        "send" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let text = need(a, 1)?.to_string();
+            if a.dry_run {
+                out.push(json!({"dry_run": true, "channel": ch, "content": text}).to_string());
+            } else {
+                let m = st.ctx.call(
+                    "POST",
+                    &format!("/channels/{ch}/messages"),
+                    Some(json!({"content": text})),
+                )?;
+                if a.json {
+                    out.push(json!({"id": id_of(&m), "channel": ch}).to_string());
+                } else {
+                    out.push(format!("sent {}", id_of(&m)));
+                }
+            }
+        }
+        "reply" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let mid = need(a, 1)?.to_string();
+            let text = need(a, 2)?.to_string();
+            if a.dry_run {
+                out.push(
+                    json!({"dry_run": true, "channel": ch, "message_reference": mid, "content": text})
+                        .to_string(),
+                );
+            } else {
+                let m = st.ctx.call(
+                    "POST",
+                    &format!("/channels/{ch}/messages"),
+                    Some(json!({
+                        "content": text,
+                        "message_reference": {"message_id": mid, "channel_id": ch}
+                    })),
+                )?;
+                let quoted = m
+                    .get("referenced_message")
+                    .and_then(|q| q.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if a.json {
+                    out.push(json!({"id": id_of(&m), "quoted": quoted, "channel": ch}).to_string());
+                } else {
+                    out.push(format!("sent {} quoting {}", id_of(&m), short(&quoted, 40)));
+                }
+            }
+        }
+        "del" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let mid = need(a, 1)?.to_string();
+            st.ctx
+                .call("DELETE", &format!("/channels/{ch}/messages/{mid}"), None)?;
+            if a.json {
+                out.push(json!({"deleted": mid}).to_string());
+            } else {
+                out.push(format!("deleted {mid}"));
+            }
+        }
+        other => return Err(format!("unknown command {other}")),
+    }
+    Ok(out.join("\n"))
+}
+
+// -------------------------------------------------------------------- daemon
+fn serve(argv: Vec<String>) {
+    let a = parse_args(argv.clone());
+    let listener = match TcpListener::bind(("127.0.0.1", a.listen)) {
+        Ok(l) => l,
+        Err(e) => {
+            // another daemon already owns the port: nothing to do
+            eprintln!("dc serve: {e}");
+            return;
+        }
+    };
+    // Token is optional at startup: env first, then the debug browser. A request that
+    // carries its own token upgrades the daemon, and a missing token is only an error
+    // when a command actually needs it.
+    let mut from_cdp = false;
+    let mut tok = resolve_token(&a);
+    if tok.is_none() {
+        if let Ok(t) = token_from_cdp(&a.cdp) {
+            tok = Some(t);
+            from_cdp = true;
+        }
+    }
+    let mut st = State::new(
+        Ctx::new(tok.unwrap_or_default(), a.cdp.clone()),
+        Duration::from_secs(30),
+    );
+    st.ctx.from_cdp = from_cdp;
+    listener.set_nonblocking(false).ok();
+    let mut last = Instant::now();
+
+    for conn in listener.incoming() {
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| {
+            // fall back to an owned stream read; try_clone only fails on odd handles
+            TcpStream::connect(("127.0.0.1", a.listen)).expect("self connect")
+        }));
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            if last.elapsed() > Duration::from_secs(a.idle) {
+                return;
+            }
+            continue;
+        }
+        last = Instant::now();
+        let req: Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = stream.write_all(b"{\"ok\":false,\"err\":\"bad json\"}\n");
+                continue;
+            }
+        };
+        if req.get("stop").and_then(Value::as_bool) == Some(true) {
+            let _ = stream.write_all(
+                b"{\"ok\":true,\"out\":\"stopped\"}
+",
+            );
+            let _ = stream.flush();
+            return;
+        }
+        let argv_req: Vec<String> = req
+            .get("argv")
+            .and_then(Value::as_array)
+            .map(|v| {
+                v.iter()
+                    .map(|x| x.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(t) = req.get("token").and_then(Value::as_str) {
+            if !t.is_empty() {
+                st.ctx.tok = t.to_string();
+                st.ctx.from_cdp = false;
+            }
+        }
+        if st.ctx.tok.is_empty() {
+            let _ = stream.write_all(
+                b"{\"ok\":false,\"err\":\"no token: set DISCORD_TOKEN or open the debug browser\"}
+",
+            );
+            continue;
+        }
+        let mut ra = parse_args(argv_req);
+        ra.listen = a.listen;
+        let reply = match execute(&ra, &mut st) {
+            Ok(o) => json!({"ok": true, "out": o}),
+            Err(e) => json!({"ok": false, "err": e}),
+        };
+        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+enum Reach {
+    /// nothing listening on the port
+    Unreachable,
+    /// the daemon answered, but with an error
+    Error(String),
+}
+
+fn daemon_roundtrip(argv: &[String], port: u16, token: Option<&str>) -> Result<String, Reach> {
+    let mut s = TcpStream::connect_timeout(
+        &format!("127.0.0.1:{port}").parse().unwrap(),
+        Duration::from_millis(250),
+    )
+    .map_err(|_| Reach::Unreachable)?;
+    s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let body = match token {
+        Some(t) => json!({"argv": argv, "token": t}),
+        None => json!({"argv": argv}),
+    };
+    s.write_all(format!("{body}\n").as_bytes())
+        .map_err(|e| Reach::Error(format!("daemon write: {e}")))?;
+    let mut line = String::new();
+    BufReader::new(s)
+        .read_line(&mut line)
+        .map_err(|e| Reach::Error(format!("daemon read: {e}")))?;
+    let v: Value =
+        serde_json::from_str(line.trim()).map_err(|e| Reach::Error(format!("resp json: {e}")))?;
+    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(v.get("out")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    } else {
+        Err(Reach::Error(
+            v.get("err")
+                .and_then(Value::as_str)
+                .unwrap_or("daemon error")
+                .to_string(),
+        ))
+    }
+}
+
+fn daemon_stop(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{port}");
+    match TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(250)) {
+        Ok(mut s) => {
+            let _ = s.write_all(
+                b"{\"stop\":true}
+",
+            );
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn spawn_daemon(port: u16) {
+    let exe = std::env::current_exe().unwrap_or_else(|_| "dc".into());
+    let _ = Command::new(exe)
+        .arg("serve")
+        .arg("--listen")
+        .arg(port.to_string())
+        .spawn();
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        eprintln!("usage: dc <me|dms|read|find|send|reply|del|poll> [args] [--json]");
+        std::process::exit(2);
+    }
+    if argv[0] == "serve" {
+        serve(argv);
+        return;
+    }
+    if argv[0] == "stop" {
+        let port = parse_args(argv.clone()).listen;
+        println!(
+            "{}",
+            if daemon_stop(port) {
+                "stopped"
+            } else {
+                "no daemon"
+            }
+        );
+        return;
+    }
+    let a = parse_args(argv.clone());
+
+    // A token from the environment (or --token) is handed to the daemon on every
+    // request, so a warm daemon works with no browser at all.
+    let env_tok = resolve_token(&a);
+
+    match daemon_roundtrip(&argv, a.listen, env_tok.as_deref()) {
+        Ok(out) => {
+            println!("{out}");
+            return;
+        }
+        Err(Reach::Error(e)) => {
+            // the daemon is alive and the command failed: report it, don't respawn
+            eprintln!("dc: {e}");
+            std::process::exit(1);
+        }
+        Err(Reach::Unreachable) => {
+            spawn_daemon(a.listen);
+            let deadline = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+                match daemon_roundtrip(&argv, a.listen, env_tok.as_deref()) {
+                    Ok(out) => {
+                        println!("{out}");
+                        return;
+                    }
+                    Err(Reach::Error(e)) => {
+                        eprintln!("dc: {e}");
+                        std::process::exit(1);
+                    }
+                    Err(Reach::Unreachable) => continue,
+                }
+            }
+        }
+    }
+
+    let mut from_cdp = false;
+    let tok = match resolve_token(&a) {
+        Some(t) => t,
+        None => match token_from_cdp(&a.cdp) {
+            Ok(t) => {
+                from_cdp = true;
+                t
+            }
+            Err(e) => {
+                eprintln!("dc: {e}");
+                std::process::exit(1);
+            }
+        },
+    };
+    let mut st = State::new(Ctx::new(tok, a.cdp.clone()), Duration::from_secs(30));
+    st.ctx.from_cdp = from_cdp;
+    match execute(&a, &mut st) {
+        Ok(out) => println!("{out}"),
+        Err(e) => {
+            eprintln!("dc: {e}");
+            std::process::exit(1);
+        }
+    }
+}
