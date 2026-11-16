@@ -515,6 +515,60 @@ fn chan_label(c: &Value) -> String {
     s
 }
 
+/// Bot messages usually carry embeds and no content; surface something readable.
+fn body_of(m: &Value, width: usize) -> String {
+    let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+    if !text.trim().is_empty() {
+        return short(text, width);
+    }
+    if let Some(e) = m
+        .get("embeds")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+    {
+        let title = e.get("title").and_then(Value::as_str).unwrap_or("");
+        let desc = e.get("description").and_then(Value::as_str).unwrap_or("");
+        let author = e
+            .get("author")
+            .and_then(|a| a.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let fields: Vec<String> = e
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|fs| {
+                fs.iter()
+                    .map(|f| {
+                        format!(
+                            "{} {}",
+                            f.get("name").and_then(Value::as_str).unwrap_or(""),
+                            f.get("value").and_then(Value::as_str).unwrap_or("")
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let joined = [author, title, desc, &fields.join(" | ")]
+            .iter()
+            .filter(|x| !x.trim().is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" - ");
+        if !joined.is_empty() {
+            return format!("[embed] {}", short(&joined, width));
+        }
+        return "[embed]".to_string();
+    }
+    if m.get("attachments")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+    {
+        return "[attachment]".to_string();
+    }
+    String::new()
+}
+
 fn author(m: &Value) -> String {
     m.get("author")
         .and_then(|a| {
@@ -692,6 +746,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                     .iter()
                     .map(|m| {
                         json!({"id": id_of(m), "author": author(m), "content": m.get("content"),
+                               "body": body_of(m, 200),
                                "quoted": m.get("referenced_message").and_then(|q| q.get("id"))})
                     })
                     .collect();
@@ -707,10 +762,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                         "{} {}: {}{}",
                         id_of(m),
                         author(m),
-                        short(
-                            m.get("content").and_then(Value::as_str).unwrap_or(""),
-                            a.width
-                        ),
+                        body_of(m, a.width),
                         q
                     ));
                 }
@@ -837,10 +889,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                                 "{} {}: {}",
                                 id_of(m),
                                 author(m),
-                                short(
-                                    m.get("content").and_then(Value::as_str).unwrap_or(""),
-                                    a.width
-                                )
+                                body_of(m, a.width)
                             ));
                         }
                     }
@@ -939,10 +988,7 @@ fn watch_loop(
                     "{} {}: {}",
                     id_of(m),
                     author(m),
-                    short(
-                        m.get("content").and_then(Value::as_str).unwrap_or(""),
-                        ra.width
-                    )
+                    body_of(m, ra.width)
                 ));
             }
             return Ok(out.join(
