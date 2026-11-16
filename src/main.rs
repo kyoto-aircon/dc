@@ -37,6 +37,7 @@ struct Args {
     since: Option<String>,
     dry_run: bool,
     fresh: bool,
+    timeout: u64,
     listen: u16,
     idle: u64,
 }
@@ -53,6 +54,7 @@ fn parse_args(argv: Vec<String>) -> Args {
         since: None,
         dry_run: false,
         fresh: false,
+        timeout: 60,
         listen: PORT,
         idle: IDLE_SECS,
     };
@@ -62,6 +64,7 @@ fn parse_args(argv: Vec<String>) -> Args {
             "--json" => a.json = true,
             "--dry-run" => a.dry_run = true,
             "--fresh" => a.fresh = true,
+            "--timeout" => a.timeout = it.next().and_then(|v| v.parse().ok()).unwrap_or(60),
             "--token" => a.token = it.next(),
             "--cdp" => a.cdp = it.next().unwrap_or_else(|| CDP.to_string()),
             "--since" => a.since = it.next(),
@@ -569,6 +572,8 @@ struct State {
     ctx: Ctx,
     /// channel id -> (messages oldest-first, when fetched)
     cache: std::collections::HashMap<String, (Vec<Value>, Instant)>,
+    /// last time a channel was polled by a watcher
+    checked: std::collections::HashMap<String, Instant>,
     ttl: Duration,
 }
 
@@ -577,6 +582,7 @@ impl State {
         State {
             ctx,
             cache: std::collections::HashMap::new(),
+            checked: std::collections::HashMap::new(),
             ttl,
         }
     }
@@ -606,6 +612,30 @@ impl State {
         self.cache
             .insert(ch.to_string(), (list.clone(), Instant::now()));
         Ok(list)
+    }
+
+    /// Poll a channel at most once per `min`, sharing the result with every watcher.
+    fn refresh(&mut self, ch: &str, min: Duration) -> Result<(), String> {
+        if let Some(at) = self.checked.get(ch) {
+            if at.elapsed() < min {
+                return Ok(());
+            }
+        }
+        let msgs = self
+            .ctx
+            .call("GET", &format!("/channels/{ch}/messages?limit=25"), None)?;
+        let mut list = msgs.as_array().cloned().unwrap_or_default();
+        list.reverse();
+        self.cache.insert(ch.to_string(), (list, Instant::now()));
+        self.checked.insert(ch.to_string(), Instant::now());
+        Ok(())
+    }
+
+    fn cached(&self, ch: &str) -> Vec<Value> {
+        self.cache
+            .get(ch)
+            .map(|(m, _)| m.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -653,6 +683,9 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
             if let Some(since) = &a.since {
                 let floor: u128 = since.parse().unwrap_or(0);
                 list.retain(|m| id_of(m).parse::<u128>().unwrap_or(0) > floor);
+            }
+            if a.cmd == "read" && list.len() > limit {
+                list = list.split_off(list.len() - limit);
             }
             if a.json {
                 let rows: Vec<Value> = list
@@ -747,6 +780,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                         "message_reference": {"message_id": mid, "channel_id": ch}
                     })),
                 )?;
+                st.cache.remove(&ch);
                 let quoted = m
                     .get("referenced_message")
                     .and_then(|q| q.get("content"))
@@ -771,6 +805,53 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 out.push(format!("deleted {mid}"));
             }
         }
+        "watch" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let since_raw = a
+                .since
+                .clone()
+                .or_else(|| a.rest.get(1).cloned())
+                .unwrap_or_default();
+            let since: u128 = since_raw.parse().unwrap_or(0);
+            let deadline = Instant::now() + Duration::from_secs(a.timeout);
+            loop {
+                st.refresh(&ch, Duration::from_millis(1500))?;
+                let list = st.cached(&ch);
+                let fresh: Vec<Value> = list
+                    .iter()
+                    .filter(|m| id_of(m).parse::<u128>().unwrap_or(0) > since)
+                    .cloned()
+                    .collect();
+                if !fresh.is_empty() {
+                    if a.json {
+                        let rows: Vec<Value> = fresh
+                            .iter()
+                            .map(|m| {
+                                json!({"id": id_of(m), "author": author(m), "content": m.get("content")})
+                            })
+                            .collect();
+                        out.push(Value::Array(rows).to_string());
+                    } else {
+                        for m in &fresh {
+                            out.push(format!(
+                                "{} {}: {}",
+                                id_of(m),
+                                author(m),
+                                short(
+                                    m.get("content").and_then(Value::as_str).unwrap_or(""),
+                                    a.width
+                                )
+                            ));
+                        }
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
         other => return Err(format!("unknown command {other}")),
     }
     Ok(out.join("\n"))
@@ -782,14 +863,10 @@ fn serve(argv: Vec<String>) {
     let listener = match TcpListener::bind(("127.0.0.1", a.listen)) {
         Ok(l) => l,
         Err(e) => {
-            // another daemon already owns the port: nothing to do
             eprintln!("dc serve: {e}");
             return;
         }
     };
-    // Token is optional at startup: env first, then the debug browser. A request that
-    // carries its own token upgrades the daemon, and a missing token is only an error
-    // when a command actually needs it.
     let (tok, from_cdp) = match acquire_token(&a, true) {
         Ok((t, cdp)) => (Some(t), cdp),
         Err(e) => {
@@ -802,73 +879,155 @@ fn serve(argv: Vec<String>) {
         Duration::from_secs(30),
     );
     st.ctx.from_cdp = from_cdp;
-    listener.set_nonblocking(false).ok();
-    let mut last = Instant::now();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(st));
+    let idle = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
 
-    for conn in listener.incoming() {
-        let mut stream = match conn {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| {
-            // fall back to an owned stream read; try_clone only fails on odd handles
-            TcpStream::connect(("127.0.0.1", a.listen)).expect("self connect")
-        }));
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-            if last.elapsed() > Duration::from_secs(a.idle) {
-                return;
+    listener.set_nonblocking(true).ok();
+
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let s = shared.clone();
+                let i = idle.clone();
+                let port = a.listen;
+                std::thread::spawn(move || handle_conn(stream, s, i, port));
             }
-            continue;
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let since = *idle.lock().unwrap();
+                if since.elapsed() > Duration::from_secs(a.idle) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
-        last = Instant::now();
-        let req: Value = match serde_json::from_str(line.trim()) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = stream.write_all(b"{\"ok\":false,\"err\":\"bad json\"}\n");
-                continue;
-            }
+    }
+}
+
+/// Long-poll a channel without holding the daemon lock: check, release, sleep, repeat.
+/// Holding the lock for the whole timeout starves every other client (measured: a 20s
+/// watch pushed concurrent reads to 19-52s).
+fn watch_loop(
+    shared: &std::sync::Arc<std::sync::Mutex<State>>,
+    ra: &Args,
+) -> Result<String, String> {
+    let since_raw = ra
+        .since
+        .clone()
+        .or_else(|| ra.rest.get(1).cloned())
+        .unwrap_or_default();
+    let since: u128 = since_raw.parse().unwrap_or(0);
+
+    let ch = {
+        let mut g = shared.lock().map_err(|_| "state poisoned".to_string())?;
+        resolve_channel(&mut g.ctx, need(ra, 0)?)?
+    };
+    let deadline = Instant::now() + Duration::from_secs(ra.timeout);
+    loop {
+        let fresh = {
+            let mut g = shared.lock().map_err(|_| "state poisoned".to_string())?;
+            g.refresh(&ch, Duration::from_millis(1500))?;
+            let list = g.cached(&ch);
+            list.into_iter()
+                .filter(|m| id_of(m).parse::<u128>().unwrap_or(0) > since)
+                .collect::<Vec<Value>>()
         };
-        if req.get("stop").and_then(Value::as_bool) == Some(true) {
-            let _ = stream.write_all(
-                b"{\"ok\":true,\"out\":\"stopped\"}
+        if !fresh.is_empty() {
+            let mut out = Vec::new();
+            for m in &fresh {
+                out.push(format!(
+                    "{} {}: {}",
+                    id_of(m),
+                    author(m),
+                    short(
+                        m.get("content").and_then(Value::as_str).unwrap_or(""),
+                        ra.width
+                    )
+                ));
+            }
+            return Ok(out.join(
+                "
 ",
-            );
-            let _ = stream.flush();
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Ok(String::new());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// One connection: read a JSON request line, run it, write a JSON reply line.
+fn handle_conn(
+    mut stream: TcpStream,
+    shared: std::sync::Arc<std::sync::Mutex<State>>,
+    idle: std::sync::Arc<std::sync::Mutex<Instant>>,
+    listen: u16,
+) {
+    stream.set_nonblocking(false).ok();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let mut line = String::new();
+    let cloned = match stream.try_clone() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    if BufReader::new(cloned).read_line(&mut line).is_err() || line.trim().is_empty() {
+        return;
+    }
+    *idle.lock().unwrap() = Instant::now();
+    let req: Value = match serde_json::from_str(line.trim()) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = stream.write_all(b"{\"ok\":false,\"err\":\"bad json\"}\n");
             return;
         }
-        let argv_req: Vec<String> = req
-            .get("argv")
-            .and_then(Value::as_array)
-            .map(|v| {
-                v.iter()
-                    .map(|x| x.as_str().unwrap_or("").to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(t) = req.get("token").and_then(Value::as_str) {
-            if !t.is_empty() {
-                st.ctx.tok = t.to_string();
-                st.ctx.from_cdp = false;
-            }
-        }
-        if st.ctx.tok.is_empty() {
-            let _ = stream.write_all(
-                b"{\"ok\":false,\"err\":\"no token: set DISCORD_TOKEN or open the debug browser\"}
-",
-            );
-            continue;
-        }
-        let mut ra = parse_args(argv_req);
-        ra.listen = a.listen;
-        let reply = match execute(&ra, &mut st) {
+    };
+    if req.get("stop").and_then(Value::as_bool) == Some(true) {
+        let _ = stream.write_all(b"{\"ok\":true,\"out\":\"stopped\"}\n");
+        let _ = stream.flush();
+        std::process::exit(0);
+    }
+    let argv_req: Vec<String> = req
+        .get("argv")
+        .and_then(Value::as_array)
+        .map(|v| {
+            v.iter()
+                .map(|x| x.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ra = parse_args(argv_req);
+    ra.listen = listen;
+
+    let reply = if ra.cmd == "watch" {
+        match watch_loop(&shared, &ra) {
             Ok(o) => json!({"ok": true, "out": o}),
             Err(e) => json!({"ok": false, "err": e}),
+        }
+    } else {
+        let mut guard = match shared.lock() {
+            Ok(g) => g,
+            Err(_) => return,
         };
-        let _ = stream.write_all(format!("{reply}\n").as_bytes());
-        let _ = stream.flush();
-    }
+        if let Some(t) = req.get("token").and_then(Value::as_str) {
+            if !t.is_empty() {
+                guard.ctx.tok = t.to_string();
+                guard.ctx.from_cdp = false;
+            }
+        }
+        if guard.ctx.tok.is_empty() {
+            let _ = stream.write_all(
+                b"{\"ok\":false,\"err\":\"no token: set DISCORD_TOKEN (env or .env), or start a Chromium with --remote-debugging-port=9222\"}\n",
+            );
+            return;
+        }
+        match execute(&ra, &mut guard) {
+            Ok(o) => json!({"ok": true, "out": o}),
+            Err(e) => json!({"ok": false, "err": e}),
+        }
+    };
+    let _ = stream.write_all(format!("{reply}\n").as_bytes());
+    let _ = stream.flush();
 }
 
 enum Reach {
@@ -884,7 +1043,7 @@ fn daemon_roundtrip(argv: &[String], port: u16, token: Option<&str>) -> Result<S
         Duration::from_millis(250),
     )
     .map_err(|_| Reach::Unreachable)?;
-    s.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    s.set_read_timeout(Some(Duration::from_secs(180))).ok();
     let body = match token {
         Some(t) => json!({"argv": argv, "token": t}),
         None => json!({"argv": argv}),
