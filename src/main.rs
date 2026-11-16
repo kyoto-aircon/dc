@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
-const CDP: &str = "http://127.0.0.1:9222";
+const CDP: &str = "http://127.0.0.1:9223";
 const PORT: u16 = 8790;
 const IDLE_SECS: u64 = 600;
 
@@ -290,7 +290,7 @@ fn launch_debug_browser() -> bool {
     };
     Command::new(bin)
         .args([
-            "--remote-debugging-port=9222",
+            "--remote-debugging-port=9223",
             &format!("--user-data-dir={profile}"),
             "--no-first-run",
             "--no-default-browser-check",
