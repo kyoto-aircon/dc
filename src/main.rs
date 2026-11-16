@@ -1043,7 +1043,15 @@ fn daemon_roundtrip(argv: &[String], port: u16, token: Option<&str>) -> Result<S
         Duration::from_millis(250),
     )
     .map_err(|_| Reach::Unreachable)?;
-    s.set_read_timeout(Some(Duration::from_secs(180))).ok();
+    // the socket must outlive the longest watch: --timeout + slack, else a long poll
+    // dies with "daemon read" before its own deadline
+    let mut wait = 200u64;
+    if let Some(i) = argv.iter().position(|a| a == "--timeout") {
+        if let Some(v) = argv.get(i + 1).and_then(|x| x.parse::<u64>().ok()) {
+            wait = v + 30;
+        }
+    }
+    s.set_read_timeout(Some(Duration::from_secs(wait))).ok();
     let body = match token {
         Some(t) => json!({"argv": argv, "token": t}),
         None => json!({"argv": argv}),
