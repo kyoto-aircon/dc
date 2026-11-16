@@ -916,13 +916,10 @@ fn serve(argv: Vec<String>) {
             return;
         }
     };
-    let (tok, from_cdp) = match acquire_token(&a, true) {
-        Ok((t, cdp)) => (Some(t), cdp),
-        Err(e) => {
-            eprintln!("dc serve: {e}");
-            (None, false)
-        }
-    };
+    // Bind and accept immediately: token acquisition (CDP read, browser launch) can
+    // take seconds and blocking the accept loop made the first client hang.
+    let tok = resolve_token(&a);
+    let from_cdp = false;
     let mut st = State::new(
         Ctx::new(tok.unwrap_or_default(), a.cdp.clone()),
         Duration::from_secs(30),
@@ -1062,10 +1059,23 @@ fn handle_conn(
             }
         }
         if guard.ctx.tok.is_empty() {
-            let _ = stream.write_all(
-                b"{\"ok\":false,\"err\":\"no token: set DISCORD_TOKEN (env or .env), or start a Chromium with --remote-debugging-port=9222\"}\n",
-            );
-            return;
+            match acquire_token(&ra, true) {
+                Ok((t, cdp)) => {
+                    guard.ctx.tok = t;
+                    guard.ctx.from_cdp = cdp;
+                }
+                Err(e) => {
+                    let msg = json!({"ok": false, "err": e});
+                    let _ = stream.write_all(
+                        format!(
+                            "{msg}
+"
+                        )
+                        .as_bytes(),
+                    );
+                    return;
+                }
+            }
         }
         match execute(&ra, &mut guard) {
             Ok(o) => json!({"ok": true, "out": o}),
