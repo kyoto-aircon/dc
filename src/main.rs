@@ -469,6 +469,55 @@ impl Ctx {
     }
 }
 
+/// POST a file as an attachment with an optional caption (multipart/form-data).
+fn upload(ctx: &mut Ctx, ch: &str, path: &str, caption: &str) -> Result<Value, String> {
+    const CRLF: &str = "\r\n";
+    let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.png");
+    let boundary = "----dcBoundary7f3a";
+    let payload = json!({ "content": caption }).to_string();
+
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}{CRLF}Content-Disposition: form-data; name=\"payload_json\"{CRLF}{CRLF}{payload}{CRLF}"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}{CRLF}Content-Disposition: form-data; name=\"files[0]\"; filename=\"{name}\"{CRLF}Content-Type: application/octet-stream{CRLF}{CRLF}"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("{CRLF}--{boundary}--{CRLF}").as_bytes());
+
+    let url = format!("{API}/channels/{ch}/messages");
+    let req = ctx
+        .agent
+        .request("POST", &url)
+        .set("Authorization", &ctx.tok)
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        );
+    match req.send_bytes(&body) {
+        Ok(r) => {
+            let txt = r.into_string().unwrap_or_default();
+            serde_json::from_str(&txt).map_err(|e| format!("json: {e}"))
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let t = r.into_string().unwrap_or_default();
+            Err(format!("upload {code}: {}", &t[..t.len().min(160)]))
+        }
+        Err(e) => Err(format!("upload: {e}")),
+    }
+}
+
 fn short(s: &str, n: usize) -> String {
     let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= n {
@@ -518,8 +567,25 @@ fn chan_label(c: &Value) -> String {
 /// Bot messages usually carry embeds and no content; surface something readable.
 fn body_of(m: &Value, width: usize) -> String {
     let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+    let files: Vec<String> = m
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|f| {
+                    f.get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("file")
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     if !text.trim().is_empty() {
-        return short(text, width);
+        if files.is_empty() {
+            return short(text, width);
+        }
+        return format!("{} [file: {}]", short(text, width), files.join(", "));
     }
     if let Some(e) = m
         .get("embeds")
@@ -619,6 +685,25 @@ fn resolve_channel(c: &mut Ctx, arg: &str) -> Result<String, String> {
             .to_string());
     }
     Err(format!("no DM matching {arg:?} (try: dc dms)"))
+}
+
+fn resolve_guild(c: &mut Ctx, arg: &str) -> Result<String, String> {
+    if arg.len() >= 15 && arg.chars().all(|ch| ch.is_ascii_digit()) {
+        return Ok(arg.to_string());
+    }
+    let gs = c.call("GET", "/users/@me/guilds", None)?;
+    let list = gs.as_array().cloned().unwrap_or_default();
+    let needle = arg.to_lowercase();
+    if let Some(g) = list.iter().find(|g| {
+        g.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase()
+            .contains(&needle)
+    }) {
+        return Ok(id_of(g));
+    }
+    Err(format!("no guild matching {arg:?} (try: dc guilds)"))
 }
 
 // ------------------------------------------------------------------ commands
@@ -726,6 +811,39 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 }
             }
         }
+        "guilds" => {
+            let gs = st.ctx.call("GET", "/users/@me/guilds", None)?;
+            let list = gs.as_array().cloned().unwrap_or_default();
+            for g in list.iter().take(a.n.max(50)) {
+                out.push(format!(
+                    "{}  {}",
+                    id_of(g),
+                    g.get("name").and_then(Value::as_str).unwrap_or("?")
+                ));
+            }
+        }
+        "channels" => {
+            let gid = resolve_guild(&mut st.ctx, need(a, 0)?)?;
+            let cs = st
+                .ctx
+                .call("GET", &format!("/guilds/{gid}/channels"), None)?;
+            let list = cs.as_array().cloned().unwrap_or_default();
+            let needle = a.rest.get(1).map(|s| s.to_lowercase());
+            for c in list.iter() {
+                let name = c.get("name").and_then(Value::as_str).unwrap_or("?");
+                if let Some(n) = &needle {
+                    if !name.to_lowercase().contains(n) {
+                        continue;
+                    }
+                }
+                out.push(format!(
+                    "{}  #{}  type {}",
+                    id_of(c),
+                    name,
+                    c.get("type").and_then(Value::as_u64).unwrap_or(0)
+                ));
+            }
+        }
         "read" | "poll" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
             let limit = if a.cmd == "read" {
@@ -747,6 +865,8 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                     .map(|m| {
                         json!({"id": id_of(m), "author": author(m), "content": m.get("content"),
                                "body": body_of(m, 200),
+                               "ts": m.get("timestamp"),
+                               "attachments": m.get("attachments"),
                                "quoted": m.get("referenced_message").and_then(|q| q.get("id"))})
                     })
                     .collect();
@@ -843,6 +963,25 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                     out.push(json!({"id": id_of(&m), "quoted": quoted, "channel": ch}).to_string());
                 } else {
                     out.push(format!("sent {} quoting {}", id_of(&m), short(&quoted, 40)));
+                }
+            }
+        }
+        "attach" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let path = need(a, 1)?.to_string();
+            let caption = a.rest.get(2).cloned().unwrap_or_default();
+            if a.dry_run {
+                out.push(
+                    json!({"dry_run": true, "channel": ch, "file": path, "content": caption})
+                        .to_string(),
+                );
+            } else {
+                let m = upload(&mut st.ctx, &ch, &path, &caption)?;
+                st.cache.remove(&ch);
+                if a.json {
+                    out.push(json!({"id": id_of(&m), "channel": ch}).to_string());
+                } else {
+                    out.push(format!("sent {} with {path}", id_of(&m)));
                 }
             }
         }
