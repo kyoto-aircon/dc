@@ -37,6 +37,7 @@ struct Args {
     since: Option<String>,
     dry_run: bool,
     fresh: bool,
+    typing: bool,
     timeout: u64,
     listen: u16,
     idle: u64,
@@ -53,6 +54,7 @@ fn parse_args(argv: Vec<String>) -> Args {
         width: 80,
         since: None,
         dry_run: false,
+        typing: false,
         fresh: false,
         timeout: 60,
         listen: PORT,
@@ -70,6 +72,7 @@ fn parse_args(argv: Vec<String>) -> Args {
             "--since" => a.since = it.next(),
             "--listen" => a.listen = it.next().and_then(|v| v.parse().ok()).unwrap_or(PORT),
             "--idle" => a.idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(IDLE_SECS),
+            "--type" => a.typing = true,
             "-n" => a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "--width" => a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80),
             s if s.starts_with('-') => {
@@ -467,6 +470,21 @@ impl Ctx {
             other => other,
         }
     }
+}
+
+/// POST /channels/{ch}/typing so the client shows a typing indicator (lasts ~10s).
+fn show_typing(ctx: &mut Ctx, ch: &str) {
+    let _ = ctx.call("POST", &format!("/channels/{ch}/typing"), Some(json!({})));
+}
+
+/// Human-ish pause before a send: a bit per character plus jitter, capped.
+fn typing_pause(text: &str) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let base = 260 + (text.chars().count() as u64) * 34 + (nanos % 420);
+    std::thread::sleep(std::time::Duration::from_millis(base.min(6000)));
 }
 
 /// POST a file as an attachment with an optional caption (multipart/form-data).
@@ -916,12 +934,21 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 None => return Err(format!("no message containing {needle:?} in last 100")),
             }
         }
+        "typing" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            show_typing(&mut st.ctx, &ch);
+            out.push("typing".to_string());
+        }
         "send" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
             let text = need(a, 1)?.to_string();
             if a.dry_run {
                 out.push(json!({"dry_run": true, "channel": ch, "content": text}).to_string());
             } else {
+                if a.typing {
+                    show_typing(&mut st.ctx, &ch);
+                    typing_pause(&text);
+                }
                 let m = st.ctx.call(
                     "POST",
                     &format!("/channels/{ch}/messages"),
@@ -944,6 +971,10 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                         .to_string(),
                 );
             } else {
+                if a.typing {
+                    show_typing(&mut st.ctx, &ch);
+                    typing_pause(&text);
+                }
                 let m = st.ctx.call(
                     "POST",
                     &format!("/channels/{ch}/messages"),
@@ -1300,7 +1331,7 @@ fn spawn_daemon(port: u16) {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        eprintln!("usage: dc <me|dms|read|find|send|reply|del|poll> [args] [--json]");
+        eprintln!("usage: dc <me|dms|channels|read|find|send|reply|attach|del|poll|typing> [args] [--json]");
         std::process::exit(2);
     }
     if argv[0] == "serve" {
