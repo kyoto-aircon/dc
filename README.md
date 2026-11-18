@@ -83,6 +83,18 @@ The REST floor is distance, not code: `curl` TTFB to `/api/v9/users/@me` is 340-
 cold from Sydney, and a warm connection only saves 50-70ms. Sub-100ms is only reachable
 for cached reads.
 
+## Agent skill
+
+`skill/SKILL.md` is the operating manual for an agent driving this CLI: one call per
+reply cycle, `watch` for idle presence vs `sleep`+`read` when a person is waiting on
+you, `--since` discipline so you never answer yourself, embed/sticker rendering,
+absolute paths for `dc attach`, and the DOM fallback for when no token can be
+resolved. Copy the directory into your agent's skills folder to load it.
+
+- `skill/references/cli.md` — daemon internals, token resolution, failure modes
+- `skill/references/api-reply.md` — REST reply recipe and token rules
+- `skill/references/timing.md` — latency budget and polling loop
+
 ## Warning
 
 This drives the Discord REST API with a **user token**, which is self-botting under
