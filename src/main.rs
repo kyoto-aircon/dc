@@ -38,6 +38,8 @@ struct Args {
     dry_run: bool,
     fresh: bool,
     typing: bool,
+    before: Option<String>,
+    author: Option<String>,
     timeout: u64,
     listen: u16,
     idle: u64,
@@ -55,6 +57,8 @@ fn parse_args(argv: Vec<String>) -> Args {
         since: None,
         dry_run: false,
         typing: false,
+        before: None,
+        author: None,
         fresh: false,
         timeout: 60,
         listen: PORT,
@@ -73,6 +77,8 @@ fn parse_args(argv: Vec<String>) -> Args {
             "--listen" => a.listen = it.next().and_then(|v| v.parse().ok()).unwrap_or(PORT),
             "--idle" => a.idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(IDLE_SECS),
             "--type" => a.typing = true,
+            "--before" => a.before = it.next(),
+            "--author" => a.author = it.next(),
             "-n" => a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
             "--width" => a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80),
             s if s.starts_with('-') => {
@@ -705,6 +711,21 @@ fn resolve_channel(c: &mut Ctx, arg: &str) -> Result<String, String> {
     Err(format!("no DM matching {arg:?} (try: dc dms)"))
 }
 
+/// Minimal percent-encoding for query strings.
+fn urlenc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn resolve_guild(c: &mut Ctx, arg: &str) -> Result<String, String> {
     if arg.len() >= 15 && arg.chars().all(|ch| ch.is_ascii_digit()) {
         return Ok(arg.to_string());
@@ -747,8 +768,14 @@ impl State {
 
 impl State {
     /// Recent messages for a channel, served from the daemon cache when it is fresh.
-    fn messages(&mut self, ch: &str, limit: usize, fresh: bool) -> Result<Vec<Value>, String> {
-        if !fresh {
+    fn messages(
+        &mut self,
+        ch: &str,
+        limit: usize,
+        fresh: bool,
+        before: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        if !fresh && before.is_none() {
             if let Some((ref msgs, at)) = self.cache.get(ch) {
                 if at.elapsed() < self.ttl && msgs.len() >= limit {
                     return Ok(msgs.clone());
@@ -758,7 +785,10 @@ impl State {
         let want = limit.clamp(20, 100);
         let msgs = self.ctx.call(
             "GET",
-            &format!("/channels/{ch}/messages?limit={want}"),
+            &match before {
+                Some(b) => format!("/channels/{ch}/messages?limit={want}&before={b}"),
+                None => format!("/channels/{ch}/messages?limit={want}"),
+            },
             None,
         )?;
         let mut list = msgs.as_array().cloned().unwrap_or_default();
@@ -840,6 +870,124 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 ));
             }
         }
+        "who" => {
+            let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
+            let c = st.ctx.call("GET", &format!("/channels/{ch}"), None)?;
+            if let Some(name) = c.get("name").and_then(Value::as_str) {
+                out.push(format!("#{name}"));
+            }
+            let rec = c
+                .get("recipients")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for u in rec.iter() {
+                out.push(format!(
+                    "{}  @{}  {}",
+                    u.get("id").and_then(Value::as_str).unwrap_or("?"),
+                    u.get("username").and_then(Value::as_str).unwrap_or("?"),
+                    u.get("global_name").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+        }
+        "mutual" => {
+            let uid = need(a, 0)?.to_string();
+            let gs = st.ctx.call("GET", "/users/@me/guilds", None)?;
+            let arr = gs.as_array().cloned().unwrap_or_default();
+            for g in arr.iter() {
+                let gid = id_of(g);
+                let name = g
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string();
+                let probe = format!("/guilds/{gid}/members/{uid}");
+                if st.ctx.call("GET", &probe, None).is_ok() {
+                    out.push(format!("{gid} {name}"));
+                }
+            }
+            if out.is_empty() {
+                out.push(format!("no mutual guilds with {uid}"));
+            }
+        }
+        "guildsfull" => {
+            let gid = resolve_guild(&mut st.ctx, need(a, 0)?)?;
+            let chs = st
+                .ctx
+                .call("GET", &format!("/guilds/{gid}/channels"), None)?;
+            for c in chs.as_array().cloned().unwrap_or_default().iter() {
+                out.push(format!(
+                    "{} #{} type {}",
+                    id_of(c),
+                    c.get("name").and_then(Value::as_str).unwrap_or("?"),
+                    c.get("type").and_then(Value::as_u64).unwrap_or(0)
+                ));
+            }
+        }
+        "search" => {
+            let raw = need(a, 0)?.to_string();
+            let ch = if raw.starts_with("guild:") {
+                raw
+            } else {
+                resolve_channel(&mut st.ctx, &raw)?
+            };
+            let q = need(a, 1)?.to_string();
+            let scope = if ch.starts_with("guild:") {
+                format!("/guilds/{}/messages/search", &ch[6..])
+            } else {
+                format!("/channels/{ch}/messages/search")
+            };
+            let mut url = format!("{scope}?content={}&limit={}", urlenc(&q), a.n.clamp(1, 25));
+            if let Some(au) = &a.author {
+                url.push_str(&format!("&author_id={}", urlenc(au)));
+            }
+            match st.ctx.call("GET", &url, None) {
+                Ok(v) => {
+                    let hit = v.get("total_results").and_then(Value::as_u64).unwrap_or(0);
+                    let groups = v
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for g in groups.iter() {
+                        let arr = g.as_array().cloned().unwrap_or_default();
+                        for m in arr.iter() {
+                            out.push(format!(
+                                "{} {} {}: {}",
+                                id_of(m),
+                                m.get("channel_id").and_then(Value::as_str).unwrap_or("-"),
+                                author(m),
+                                body_of(m, a.width)
+                            ));
+                        }
+                    }
+                    if groups.is_empty() {
+                        out.push(format!("0 results (total_results {hit})"));
+                    }
+                }
+                Err(e) => out.push(format!("search failed: {e}")),
+            }
+        }
+        "members" => {
+            let gid = resolve_guild(&mut st.ctx, need(a, 0)?)?;
+            let ms = st
+                .ctx
+                .call("GET", &format!("/guilds/{gid}/members?limit=1000"), None)?;
+            let list = ms.as_array().cloned().unwrap_or_default();
+            for m in list.iter() {
+                let u = m.get("user").cloned().unwrap_or(Value::Null);
+                let nick = m.get("nick").and_then(Value::as_str).unwrap_or("");
+                let user = u.get("username").and_then(Value::as_str).unwrap_or("?");
+                let gname = u.get("global_name").and_then(Value::as_str).unwrap_or("");
+                out.push(format!(
+                    "{}  {:<20} @{}  {}",
+                    u.get("id").and_then(Value::as_str).unwrap_or(""),
+                    nick,
+                    user,
+                    gname
+                ));
+            }
+        }
         "channels" => {
             let gid = resolve_guild(&mut st.ctx, need(a, 0)?)?;
             let cs = st
@@ -869,7 +1017,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
             } else {
                 100
             };
-            let mut list = st.messages(&ch, limit, a.fresh)?;
+            let mut list = st.messages(&ch, limit, a.fresh, a.before.as_deref())?;
             if let Some(since) = &a.since {
                 let floor: u128 = since.parse().unwrap_or(0);
                 list.retain(|m| id_of(m).parse::<u128>().unwrap_or(0) > floor);
@@ -881,7 +1029,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 let rows: Vec<Value> = list
                     .iter()
                     .map(|m| {
-                        json!({"id": id_of(m), "author": author(m), "content": m.get("content"),
+                        json!({"id": id_of(m), "author": author(m), "author_id": m.get("author").and_then(|x| x.get("id")), "content": m.get("content"),
                                "body": body_of(m, 200),
                                "ts": m.get("timestamp"),
                                "attachments": m.get("attachments"),
@@ -909,7 +1057,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         "find" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
             let needle = need(a, 1)?.to_lowercase();
-            let list = st.messages(&ch, 100, a.fresh)?;
+            let list = st.messages(&ch, 100, a.fresh, a.before.as_deref())?;
             match list.iter().find(|m| {
                 m.get("content")
                     .and_then(Value::as_str)
