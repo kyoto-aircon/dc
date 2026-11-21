@@ -33,6 +33,8 @@ struct Args {
     token: Option<String>,
     cdp: String,
     n: usize,
+    /// true when `-n` was passed explicitly (a named window, not the default)
+    n_set: bool,
     width: usize,
     since: Option<String>,
     dry_run: bool,
@@ -53,6 +55,7 @@ fn parse_args(argv: Vec<String>) -> Args {
         token: None,
         cdp: CDP.to_string(),
         n: 10,
+        n_set: false,
         width: 80,
         since: None,
         dry_run: false,
@@ -79,7 +82,10 @@ fn parse_args(argv: Vec<String>) -> Args {
             "--type" => a.typing = true,
             "--before" => a.before = it.next(),
             "--author" => a.author = it.next(),
-            "-n" => a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(10),
+            "-n" => {
+                a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(10);
+                a.n_set = true;
+            }
             "--width" => a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80),
             s if s.starts_with('-') => {
                 eprintln!("dc: unknown flag {s}");
@@ -746,10 +752,30 @@ fn resolve_guild(c: &mut Ctx, arg: &str) -> Result<String, String> {
 }
 
 // ------------------------------------------------------------------ commands
+/// One cached page of a channel's newest messages.
+struct Cached {
+    /// messages oldest-first
+    msgs: Vec<Value>,
+    /// API `limit` that fetched this page, so a narrow snapshot is never widened
+    asked: usize,
+    at: Instant,
+}
+
+/// Whether a cached page may answer a read of the newest `want` messages.
+///
+/// All three must hold: the page is younger than `ttl`; it was fetched with a
+/// request at least as wide as `want` (a page filled by a smaller request is a
+/// narrower snapshot, not a shorter answer); and it either holds `want` messages
+/// or proves the channel has nothing older (`len < asked`, i.e. the API returned
+/// a short page because we reached the start of the channel).
+fn cache_covers(len: usize, asked: usize, want: usize, age: Duration, ttl: Duration) -> bool {
+    age < ttl && asked >= want && (len < asked || len >= want)
+}
+
 struct State {
     ctx: Ctx,
-    /// channel id -> (messages oldest-first, when fetched)
-    cache: std::collections::HashMap<String, (Vec<Value>, Instant)>,
+    /// channel id -> newest page plus when and for what width it was fetched
+    cache: std::collections::HashMap<String, Cached>,
     /// last time a channel was polled by a watcher
     checked: std::collections::HashMap<String, Instant>,
     ttl: Duration,
@@ -768,17 +794,26 @@ impl State {
 
 impl State {
     /// Recent messages for a channel, served from the daemon cache when it is fresh.
+    ///
+    /// `explicit` marks an explicit `-n N` read. Those always call the API: a
+    /// cached page can be up to `ttl` seconds old, and by the time it is served it
+    /// may already be missing the newest messages, which is silent data loss for a
+    /// caller that named a window. The fetch still fills the cache, so the plain
+    /// default read and the watchers stay warm.
+    ///
+    /// `before` pages backwards through history; a paged read never uses the cache.
     fn messages(
         &mut self,
         ch: &str,
         limit: usize,
         fresh: bool,
         before: Option<&str>,
+        explicit: bool,
     ) -> Result<Vec<Value>, String> {
-        if !fresh && before.is_none() {
-            if let Some((ref msgs, at)) = self.cache.get(ch) {
-                if at.elapsed() < self.ttl && msgs.len() >= limit {
-                    return Ok(msgs.clone());
+        if !fresh && !explicit && before.is_none() {
+            if let Some(c) = self.cache.get(ch) {
+                if cache_covers(c.msgs.len(), c.asked, limit, c.at.elapsed(), self.ttl) {
+                    return Ok(c.msgs.clone());
                 }
             }
         }
@@ -796,8 +831,14 @@ impl State {
         if list.len() > 100 {
             list = list.split_off(list.len() - 100);
         }
-        self.cache
-            .insert(ch.to_string(), (list.clone(), Instant::now()));
+        self.cache.insert(
+            ch.to_string(),
+            Cached {
+                msgs: list.clone(),
+                asked: want,
+                at: Instant::now(),
+            },
+        );
         Ok(list)
     }
 
@@ -813,7 +854,14 @@ impl State {
             .call("GET", &format!("/channels/{ch}/messages?limit=25"), None)?;
         let mut list = msgs.as_array().cloned().unwrap_or_default();
         list.reverse();
-        self.cache.insert(ch.to_string(), (list, Instant::now()));
+        self.cache.insert(
+            ch.to_string(),
+            Cached {
+                msgs: list,
+                asked: 25,
+                at: Instant::now(),
+            },
+        );
         self.checked.insert(ch.to_string(), Instant::now());
         Ok(())
     }
@@ -821,7 +869,7 @@ impl State {
     fn cached(&self, ch: &str) -> Vec<Value> {
         self.cache
             .get(ch)
-            .map(|(m, _)| m.clone())
+            .map(|c| c.msgs.clone())
             .unwrap_or_default()
     }
 }
@@ -1017,7 +1065,13 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
             } else {
                 100
             };
-            let mut list = st.messages(&ch, limit, a.fresh, a.before.as_deref())?;
+            let mut list = st.messages(
+                &ch,
+                limit,
+                a.fresh,
+                a.before.as_deref(),
+                a.cmd == "read" && a.n_set,
+            )?;
             if let Some(since) = &a.since {
                 let floor: u128 = since.parse().unwrap_or(0);
                 list.retain(|m| id_of(m).parse::<u128>().unwrap_or(0) > floor);
@@ -1057,7 +1111,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         "find" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
             let needle = need(a, 1)?.to_lowercase();
-            let list = st.messages(&ch, 100, a.fresh, a.before.as_deref())?;
+            let list = st.messages(&ch, 100, a.fresh, a.before.as_deref(), false)?;
             match list.iter().find(|m| {
                 m.get("content")
                     .and_then(Value::as_str)
@@ -1549,5 +1603,41 @@ fn main() {
             eprintln!("dc: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TTL: Duration = Duration::from_secs(30);
+    const YOUNG: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn wide_fresh_page_answers_smaller_reads() {
+        assert!(cache_covers(100, 100, 10, YOUNG, TTL));
+        assert!(cache_covers(100, 100, 100, YOUNG, TTL));
+    }
+
+    #[test]
+    fn page_from_a_narrower_request_is_not_a_hit() {
+        // refetching -n 50 must not reuse a 20-message snapshot
+        assert!(!cache_covers(20, 20, 50, YOUNG, TTL));
+        assert!(!cache_covers(50, 20, 50, YOUNG, TTL));
+    }
+
+    #[test]
+    fn stale_page_is_not_a_hit() {
+        assert!(!cache_covers(100, 100, 10, Duration::from_secs(31), TTL));
+        // the boundary is exclusive: exactly ttl old is stale
+        assert!(!cache_covers(100, 100, 10, TTL, TTL));
+    }
+
+    #[test]
+    fn short_page_means_end_of_channel() {
+        // asked 25, got 8: the channel only has 8 messages, so it covers -n 10
+        assert!(cache_covers(8, 25, 10, YOUNG, TTL));
+        // but it still cannot answer a read wider than the request it came from
+        assert!(!cache_covers(8, 25, 30, YOUNG, TTL));
     }
 }
