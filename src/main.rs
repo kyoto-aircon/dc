@@ -980,8 +980,8 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 resolve_channel(&mut st.ctx, &raw)?
             };
             let q = need(a, 1)?.to_string();
-            let scope = if ch.starts_with("guild:") {
-                format!("/guilds/{}/messages/search", &ch[6..])
+            let scope = if let Some(gid) = ch.strip_prefix("guild:") {
+                format!("/guilds/{gid}/messages/search")
             } else {
                 format!("/channels/{ch}/messages/search")
             };
