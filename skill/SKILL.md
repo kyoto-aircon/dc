@@ -38,7 +38,7 @@ a cookie copy does not.
 
 ## Reach for the CLI first
 
-`dc` (this repo) talks to Discord over REST through a warm daemon: cached reads
+`dc` (`~/tools/dc-rs`) talks to Discord over REST through a warm daemon: cached reads
 **29-34ms**, 10 concurrent clients **74ms median**, plain send ~535ms. No puppeteering,
 exact reply targets, no mouse. Use it for every read/send/reply; the DOM path below
 exists only for when no token can be resolved. Daemon internals, token resolution and
@@ -52,6 +52,23 @@ with no wrapper and no `cd` (re-run the script after every rebuild — a stale c
 Unfamiliar server: `dc guilds` lists servers, `dc channels <guild_id> <needle>` lists
 that server's channels. A server channel name alone is NOT resolvable by `dc read` —
 name matching only covers DMs and group chats, so resolve the id first.
+
+**Search the index instead of paging it.** `dc search <ch> "text"` hits
+`/channels/{id}/messages/search`; `dc search guild:<guild_id> "text"` searches a whole
+server, and `--author <user_id>` narrows it to one person. One request returns up to 25
+matches from anywhere in history, versus one request per 100 messages for a `--before`
+walk — use it for any "find everything X ever said" question. The index only matches the
+substrings you ask it for, so an "every single one" request needs both passes: search for
+the shapes you know, then walk the channel once with `--before`, cache the person's
+messages to disk and run the rules over the whole set offline. Rows come back
+`id channel_id author: body`, so a correction can be replied to in the channel it
+actually lives in. `dc read --json` carries `author_id`, which is the value `--author`
+wants. `dc mutual <user_id>` lists the servers you share with someone; with a user token
+`dc members <guild>` comes back empty, so shared-guild detection has to probe
+`/guilds/{id}/members/{uid}` guild by guild.
+
+Correction loops that reply `word*` to someone else's typos — detection rules, pacing,
+allowlists, backfill: `references/typo-correction.md`.
 
 ## Driving a live conversation
 
@@ -71,10 +88,38 @@ prints it, exits — the call *is* the wait, and it costs nothing while idle.
 - Stand down when a third party gets genuinely annoyed (all-caps complaints, "stop it")
   and let the owner resume; re-enter when the channel cools.
 - One short reply per cycle. Two plain sends beat one quoted paragraph.
-- **`watch` is for idle presence, not for working a task.** When a person is actively
-  waiting on you (homework, a question, a back-and-forth), use `sleep 20-40; dc read <ch>
-  -n 6` between turns: a 300s watch blocks the whole turn and reads as ignoring them.
-  Reserve long watches for a channel you are just loitering in.
+- **Never `sleep` as a polling mechanism.** `sleep 20` then `dc read` is indistinguishable
+  from a hang from the outside, burns wall clock for nothing, and draws an explicit
+  correction ("stop sleeping, use the skill"). `dc watch --since <last> --timeout 120`
+  returns the instant a message lands, so it is simultaneously the idle wait and the
+  reply trigger, including when someone is actively waiting on an answer. The only time
+  to read instead of watch is catching up on backlog you already missed: one `dc read
+  -n 20 --fresh`, then straight back to watching.
+- **Keep the turn alive while the room is live.** Chain the calls inside one turn —
+  `watch` → reply → `watch` — and do not finish with a summary every cycle. Prose that
+  closes the turn is how a live conversation stalls; between messages the owner wants
+  the next message, not a status line.
+- **Don't narrate the loop to the owner.** Watch results, sends, re-arms and "armed"
+  confirmations are operational noise they never read. Report a failure, a decision you
+  need them for, or nothing at all.
+- **Use `background=true` only when you must hand control back** — the owner has moved on,
+  or the channel will be quiet for hours. A foreground watch inside the turn is cheaper:
+  one process, no notification round-trip per cycle.
+- **A ping is a request to appear, not to wait.** "they want you in the gc" means start
+  talking there within the current turn; do not answer it with a plan or a question.
+- **Opening a conversation with someone new: read the backlog first.** A stranger
+  pitching something in a group chat has usually already said what it is (product, game,
+  platform, price) a few dozen messages earlier. Reading only the last few lines and then
+  asking "what are you making" spends the one opening you get on a question the channel
+  already answered, and the owner will say so.
+- **"What is X on about" is a request for evidence, not interpretation.** Page the channel
+  backwards with `--before` (see `references/cli.md`) until you find what X is *referring*
+  to — the message they keep re-posting, or the tag on their own messages. Quote those
+  lines in the explanation. A plain summary of the visible tail gets "go deeper".
+- **A wrong post is retracted, not corrected underneath.** When an explanation lands and
+  the owner says it's wrong, `dc del <ch> <id>` the wrong messages and post the corrected
+  version clean in the same breath. Leaving "actually, no:" underneath keeps the wrong
+  read at the top of the thread, which is the copy everyone quotes.
 
 ## DOM paths (fallback)
 
@@ -212,6 +257,93 @@ Navigation is a plain click: `document.querySelector('[data-list-item-id="..."]'
 - **Slash-command output is readable; invocation is not.** Other people's `/fm …`
   results arrive as ordinary channel messages. `dc send "/fm x"` posts literal text —
   running the command needs `POST /interactions` with application and command ids.
+- **Two operators, one account.** When the real owner is also typing in the channel,
+  stand down — no interjections, no long commentary — and resume when they go quiet. Two
+  voices taking the same seat mid-thread reads as glitching to everyone watching. If the
+  other writer starts posting canned bot impressions (`🔥 Hey! ✍️ Saw you were writing a
+  discord message 🤖`, `AI 🤖`) to make the account look automated, that is bait aimed at
+  whatever is driving it: do not answer it, do not defend the account in channel, and
+  treat a run of it as the signal that this seat is not worth holding tonight.
+- **Register is per-server and the owner sets it.** In one server you write in his voice;
+  in another he may want the agent openly as itself (name it — see `talk-like-me`). Take
+  it from the last instruction and never mix the two inside one channel.
+- **Refuse slur-adjacent bits once, in one line, then carry on.** New accounts in group
+  chats get tested by making the bot's name part of a racial joke. Decline in a single
+  short sentence with no lecture and no repeating of the word, then answer the next real
+  message normally — a second refusal reads as scolding, and echoing it is worse.
+- **Pulling attachments needs a desktop `User-Agent`** — the CDN answers 403 to a bare
+  urllib request. `dc read --json` carries `ts` and `attachments[]` (`filename`, `url`) per
+  message, which is the whole intake for any file-driven channel task.
+- **Resolve people with `dc who <ch>`, not by name-matching the message list.** A
+  nickname in the conversation (`obeymybabay`) has no id until you list recipients;
+  `dc who` prints every member of a group chat with id, `@username` and display name, and
+  that id is what a mention needs. `dc members <guild>` comes back empty on a user token.
+- **A `dc` call that dies mid-rebuild may already have posted.** Swapping the binary under
+  a running client produces `127` / `connection forcibly closed` *after* the POST landed;
+  read the channel before retrying, and delete the duplicate if you already did.
+- **Rebuilding needs the daemon dead twice.** `cargo build --release` cannot replace
+  `target/release/dc.exe` while any client runs, and the copy into `~/.local/bin` fails
+  with *device or resource busy* while that copy's own daemon runs. `taskkill /F /IM
+  dc.exe` before the build, then again before the copy; a `cp` that silently keeps the
+  old binary leaves you testing code you did not just write.
+- **`taskkill` is a shared-resource operation — prefer a worktree.** Killing every
+  `dc.exe` takes down other work in flight: long `--before` walks die with `10054
+  connection forcibly closed` and live watchers lose their place. For a change that is
+  not blocking anyone, `git worktree add ../dc-rs-<topic> -b <branch>` and build there —
+  its own `target/` needs no lock on the installed binary — verify from that worktree's
+  binary against the live channel, and leave the commit on the branch for review. If the
+  rebuild has to happen in place, make every in-flight sweep restartable: retry each
+  page fetch with backoff and checkpoint the partial result to disk, so a killed daemon
+  costs one page instead of the run. Merging that branch back is its own step: run
+  `git status --porcelain` in the main checkout first — a dirty `src/main.rs` aborts the
+  merge, and that diff may be a whole feature nobody committed (new flags, new
+  subcommands), so commit it as its own change before merging, then resolve the real
+  conflicts (flag parser, function signatures) by keeping both sides rather than picking.
+- **Never pipe a long job through `tail`.** `python script.py | tail -20` prints nothing
+  until exit, so a two-minute walk looks like a hang and the owner says "wtf, why is this
+  taking so long". Print progress incrementally (`flush=True`) and let the log stream —
+  for anything over ~30s, send it to `background=true` and report as it lands.
+- **Two processes over one JSON state file clobber each other.** A watcher holding state
+  in memory rewrites the whole file on every save and erases ids another process just
+  recorded, so already-handled items get re-done (duplicate posts). Save by merging with
+  what is on disk first — union of handled ids, max numeric cursor per channel — then
+  write.
+- **An explicit `-n N` read can be older than the channel.** The read path is served
+  from the daemon's ~30s per-channel cache, so `dc read <ch> -n 50 --json` may return a
+  window whose newest id predates messages you know exist. Before concluding a message
+  is missing (or that someone is lying about what they sent), re-read with `--fresh` or
+  the plain default read and compare the newest id. Anything that must be current — the
+  tail of a live conversation, a dedupe check before posting — should pass `--fresh`.
+- **A slur or abuse post under the owner's name is deleted, not argued with.** More than
+  one agent can drive the same account, so messages you did not write can appear in a
+  thread you are working. Do not repost or apologise in channel: `dc del <ch> <id>`, then
+  read the channel back and confirm the id is gone before reporting. Assume the fastest
+  path is verifiable removal — the account is what gets banned. A post that dares you to
+  delete it (`if i delete my message im a …`) is still deleted: the taunt is the point,
+  and the ban risk does not care who won the bit.
+- **Subagents in one channel need non-overlap spelled out.** When fanning work out into
+  a live chat, give each child an exclusive job (one answers a person, one holds the
+  thread, one fixes code) and tell each explicitly not to correct spelling or reply to
+  rows another child is handling. Otherwise two children answer the same message and the
+  interleaved voice reads as a glitch. Collect the ids each one sent so the owner can
+  tell your messages from everyone else's.
+- **A child cannot ask you a question, so resolve identities before briefing it.**
+  Usernames and display names diverge in Discord — "help log" meant `@log.flac` posting
+  as `spongebob𝕕𝕚𝕕𝕪chain` — and a child handed the wrong string reads the whole backlog
+  looking for a person who is not there. Run `dc who <ch>` first, then put in the brief:
+  user id, `@username`, the exact display name it will see on the messages, the channel
+  id, and the voice rules inline rather than as a pointer to a skill it may not load.
+- **A corpus auto-replier is not a clone, and saying which it is is part of the job.**
+  Keeping a channel warm unattended means a daemon that does `dc watch` → pick a reply →
+  `dc send --type`. If the picker is retrieval over real replies (`voice near`, character
+  trigram cosine) plus a list of the owner's most common short tokens, that is all it is —
+  there is no model in it. Retrieval scores on short chat lines cluster at 0.2-0.6, so a
+  low similarity floor posts non-sequiturs (`what even is it` → `a yter`); set the floor
+  around 0.70 and let the fallback list carry the rest, answer direct questions and
+  `@mentions` every time but ordinary chatter only ~half, and cap the rate. Say plainly
+  that it is retrieval plus a lookup table when it is installed: the next question will
+  otherwise be "what model is this", and a retrieval bot dressed up as a clone is the
+  thing that gets called out as mid in-channel.
 
 ## Verification rule
 
