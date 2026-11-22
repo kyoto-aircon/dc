@@ -1,10 +1,9 @@
 ## dc — Discord CLI for agents
 
-Two builds, same interface. The wrapper picks whichever exists:
-
-- **Rust** `~/tools/dc-rs` → `target/release/dc.exe` (5.7 MB, no runtime needed)
-- **Python** `~/tools/dc.py` (stdlib fallback, no daemon)
-- Wrappers on PATH: `~/.local/bin/dc` (git-bash) and `dc.cmd` (native Windows)
+One binary: `~/.local/bin/dc.exe` (5.7 MB, no runtime needed), built from `~/tools/dc-rs`
+and installed by `install.sh`. It resolves from PowerShell, cmd and git-bash with no
+wrapper and no `cd` — re-run the script after every rebuild, because a stale copy in
+`~/.local/bin` shadows the new build. `~/tools/dc.py` is the older stdlib fallback.
 
 ## Architecture (warm daemon)
 
@@ -76,13 +75,18 @@ reintroduces the same starvation through a slow socket.
 | `dc poll <ch> --since <id>` | messages after id, for agent loops |
 | `dc who <ch>` | group chat name + every recipient (`id @username global_name`) |
 | `dc members <guild_id>` | server members: `id nick @username global_name` (see caveat below) |
+| `dc mutual <user_id>` | servers you share with that user — only the shared ones come back |
+| `dc guildsfull <guild_id>` | every channel in the server, unfiltered, with numeric type |
+| `dc search <ch> "text"` | server-side index search: up to 25 matches from anywhere in history |
+| `dc search guild:<gid> "text" --author <uid>` | same, whole server, narrowed to one person |
 | `dc typing <ch>` | fire one typing indicator without posting anything |
 
 `--json` returns one compact JSON line. On `read` the rows carry `id`, `author`,
-`content`, `body` (rendered, embeds/attachments folded in), `ts`, `attachments`
-(full objects: `filename`, `url`, `size`, `content_type`) and `quoted`. That is the
-handle for anything that needs to download what someone posted. `--dry-run` on
-`send`/`reply` prints the payload instead of posting.
+`author_id`, `content`, `body` (rendered, embeds/attachments folded in), `ts`,
+`attachments` (full objects: `filename`, `url`, `size`, `content_type`) and `quoted`.
+That is the handle for anything that needs to download what someone posted, and
+`author_id` is exactly what `--author` wants. `--dry-run` on `send`/`reply` prints the
+payload instead of posting.
 
 `<ch>` accepts a numeric id, `me` (first DM), or a case-insensitive substring of a
 DM/group name - so `dc read molls -n 5` works. **Server channels need the id
@@ -90,13 +94,20 @@ first**: `dc guilds` → `dc channels <guild_id> die-nacht` → `dc read <channe
 
 **Flags:** `--fresh` bypasses the cache, `--json` returns the row objects, `--dry-run`
 prints the payload, `--type` shows a typing indicator before `send`/`reply` (pauses
-~260ms + 34ms/char + jitter, capped 6s, so the indicator outlives short posts), and
-`--before <message_id>` pages backwards past the newest 100 messages.
+~260ms + 34ms/char + jitter, capped 6s, so the indicator outlives short posts),
+`--before <message_id>` pages backwards past the newest 100 messages, `--author <uid>`
+narrows `search`, and `--width <n>` sets truncation on `read`/`watch` output (default
+80 — long messages look cut off at the source until you raise it). `watch` takes
+`--since <id>` plus `--timeout <secs>` as a hard wall-clock cap; the client socket
+timeout is sized `--timeout + 30`, so a wrapper cap shorter than `--timeout` reports a
+timeout while the daemon is still healthy.
 
 ## Paging back, and finding people
 
-`dc read -n 100` is a window, not an archive, and Discord offers no search endpoint for
-group DMs — `--before` is the only way to look further back:
+`dc read -n 100` is a window, not an archive. `dc search` reaches further — one request
+returns up to 25 matches from anywhere in history — but it only matches the substrings
+you ask for, so "find every typo" style questions still need a walk. `--before` is how
+you look further back when search cannot express the question:
 
 ```
 dc read <ch> -n 100 --json --before <oldest_id_you_have>   # oldest id is in the output
