@@ -690,6 +690,195 @@ fn need(a: &Args, i: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("missing argument {}", i + 1))
 }
 
+/// `~/.dc_nicks.json` — local alias map, alias -> user id.
+fn nick_path() -> Option<std::path::PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|h| std::path::Path::new(&h).join(".dc_nicks.json"))
+}
+
+fn load_nicks() -> std::collections::BTreeMap<String, String> {
+    let mut m = std::collections::BTreeMap::new();
+    if let Some(p) = nick_path() {
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&s) {
+                for (k, v) in o {
+                    if let Some(id) = v.as_str() {
+                        m.insert(k.to_lowercase(), id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    m
+}
+
+fn save_nicks(m: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let p = nick_path().ok_or("no home directory")?;
+    let mut o = serde_json::Map::new();
+    for (k, v) in m {
+        o.insert(k.clone(), json!(v));
+    }
+    std::fs::write(
+        &p,
+        serde_json::to_string_pretty(&Value::Object(o)).unwrap_or_default(),
+    )
+    .map_err(|e| format!("write {}: {e}", p.display()))
+}
+
+/// Friends only (relationship type 1), user objects unwrapped.
+fn friends_list(c: &mut Ctx) -> Vec<Value> {
+    let rel = c
+        .call("GET", "/users/@me/relationships", None)
+        .unwrap_or(Value::Null);
+    rel.as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.get("type").and_then(Value::as_i64) == Some(1))
+        .filter_map(|r| r.get("user").cloned())
+        .filter(|u| u.get("id").is_some())
+        .collect()
+}
+
+fn person_label(u: &Value) -> String {
+    format!(
+        "{} @{} {}",
+        u.get("id").and_then(Value::as_str).unwrap_or("?"),
+        u.get("username").and_then(Value::as_str).unwrap_or("?"),
+        u.get("global_name").and_then(Value::as_str).unwrap_or("")
+    )
+}
+
+/// Nickname / @username / display name / snowflake -> user id.
+fn resolve_person(c: &mut Ctx, needle: &str) -> Result<String, String> {
+    let q = needle.trim().trim_start_matches('@').to_lowercase();
+    if q.is_empty() {
+        return Err("empty name".into());
+    }
+    if q.len() >= 15 && q.chars().all(|ch| ch.is_ascii_digit()) {
+        return Ok(q);
+    }
+    if let Some(id) = load_nicks().get(&q) {
+        return Ok(id.clone());
+    }
+    let fs = friends_list(c);
+    let mut rank: Vec<(u8, String)> = Vec::new();
+    for u in fs.iter() {
+        let un = u
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let gn = u
+            .get("global_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let r = if un == q || gn == q {
+            0
+        } else if un.starts_with(&q) || gn.starts_with(&q) {
+            1
+        } else if un.contains(&q) || gn.contains(&q) {
+            2
+        } else {
+            9
+        };
+        if r < 9 {
+            rank.push((
+                r,
+                u.get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ));
+        }
+    }
+    rank.sort();
+    let best = rank
+        .first()
+        .map(|x| x.0)
+        .ok_or_else(|| format!("no friend matches '{needle}'"))?;
+    let hits: Vec<String> = rank
+        .iter()
+        .filter(|x| x.0 == best)
+        .map(|x| x.1.clone())
+        .collect();
+    if hits.len() > 1 {
+        let names: Vec<String> = fs
+            .iter()
+            .filter(|u| {
+                hits.iter()
+                    .any(|h| u.get("id").and_then(Value::as_str) == Some(h.as_str()))
+            })
+            .map(person_label)
+            .collect();
+        return Err(format!("ambiguous '{}': {}", needle, names.join(" | ")));
+    }
+    Ok(hits[0].clone())
+}
+
+/// Rewrite `@alias` / `@friend` in outgoing text into a real mention.
+fn expand_mentions(c: &mut Ctx, text: &str) -> String {
+    if !text.contains('@') {
+        return text.to_string();
+    }
+    let nicks = load_nicks();
+    let mut friends: Option<Vec<Value>> = None;
+    let mut out = String::with_capacity(text.len());
+    for (i, chunk) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if let Some(tok) = chunk.strip_prefix('@') {
+            let bare: String = tok
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
+                .collect();
+            let rest = &tok[bare.len()..];
+            let key = bare.to_lowercase();
+            if !bare.is_empty() && key != "everyone" && key != "here" {
+                let direct = nicks.get(&key).cloned();
+                let id = direct.or_else(|| {
+                    if friends.is_none() {
+                        friends = Some(friends_list(c));
+                    }
+                    let fs = friends.as_ref()?;
+                    let hits: Vec<String> = fs
+                        .iter()
+                        .filter(|u| {
+                            let un = u
+                                .get("username")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let gn = u
+                                .get("global_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_lowercase();
+                            un == key || gn == key
+                        })
+                        .filter_map(|u| u.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect();
+                    if hits.len() == 1 {
+                        Some(hits[0].clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(id) = id {
+                    out.push_str(&format!("<@{id}>{rest}"));
+                    continue;
+                }
+            }
+        }
+        out.push_str(chunk);
+    }
+    out
+}
+
 fn resolve_channel(c: &mut Ctx, arg: &str) -> Result<String, String> {
     if arg.len() >= 15 && arg.chars().all(|c| c.is_ascii_digit()) {
         return Ok(arg.to_string());
@@ -938,6 +1127,73 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 ));
             }
         }
+        "friends" => {
+            let needle = a.rest.first().map(|s| s.to_lowercase());
+            let fs = friends_list(&mut st.ctx);
+            let mut n = 0;
+            for u in fs.iter() {
+                let id = u.get("id").and_then(Value::as_str).unwrap_or("?");
+                let un = u.get("username").and_then(Value::as_str).unwrap_or("?");
+                let gn = u.get("global_name").and_then(Value::as_str).unwrap_or("");
+                if let Some(q) = &needle {
+                    let hay = format!("{id} {un} {gn}").to_lowercase();
+                    if !hay.contains(q) {
+                        continue;
+                    }
+                }
+                if a.json {
+                    out.push(
+                        json!({"id": id, "username": un, "global_name": gn,
+                               "mention": format!("<@{id}>")})
+                        .to_string(),
+                    );
+                } else {
+                    out.push(person_label(u));
+                }
+                n += 1;
+            }
+            if n == 0 {
+                out.push("no friends matched".to_string());
+            }
+        }
+        "friend" => {
+            let id = resolve_person(&mut st.ctx, need(a, 0)?)?;
+            if a.json {
+                out.push(json!({"id": id, "mention": format!("<@{id}>")}).to_string());
+            } else {
+                out.push(format!("{id} <@{id}>"));
+            }
+        }
+        "nick" => {
+            let mut m = load_nicks();
+            match a.rest.len() {
+                0 => {
+                    if m.is_empty() {
+                        out.push("no nicknames set".to_string());
+                    }
+                    for (k, v) in m.iter() {
+                        out.push(format!("{k} -> {v}"));
+                    }
+                }
+                1 => {
+                    let k = a.rest[0].trim_start_matches('@').to_lowercase();
+                    match m.get(&k) {
+                        Some(id) => out.push(format!("{k} -> {id}")),
+                        None => {
+                            let id = resolve_person(&mut st.ctx, &k)?;
+                            out.push(format!("{k} -> {id} (friend, not aliased)"));
+                        }
+                    }
+                }
+                _ => {
+                    let k = a.rest[0].trim_start_matches('@').to_lowercase();
+                    let id = resolve_person(&mut st.ctx, &a.rest[1])?;
+                    m.insert(k.clone(), id.clone());
+                    save_nicks(&m)?;
+                    out.push(format!("{k} -> {id}"));
+                }
+            }
+        }
         "mutual" => {
             let uid = need(a, 0)?.to_string();
             let gs = st.ctx.call("GET", "/users/@me/guilds", None)?;
@@ -1143,7 +1399,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         }
         "send" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
-            let text = need(a, 1)?.to_string();
+            let text = expand_mentions(&mut st.ctx, need(a, 1)?);
             if a.dry_run {
                 out.push(json!({"dry_run": true, "channel": ch, "content": text}).to_string());
             } else {
@@ -1166,7 +1422,7 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         "reply" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
             let mid = need(a, 1)?.to_string();
-            let text = need(a, 2)?.to_string();
+            let text = expand_mentions(&mut st.ctx, need(a, 2)?);
             if a.dry_run {
                 out.push(
                     json!({"dry_run": true, "channel": ch, "message_reference": mid, "content": text})
@@ -1533,7 +1789,7 @@ fn spawn_daemon(port: u16) {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
-        eprintln!("usage: dc <me|dms|channels|read|find|send|reply|attach|del|poll|typing> [args] [--json]");
+        eprintln!("usage: dc <me|friends|friend|nick|dms|channels|read|find|send|reply|attach|del|poll|typing> [args] [--json]");
         std::process::exit(2);
     }
     if argv[0] == "serve" {

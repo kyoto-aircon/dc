@@ -76,6 +76,9 @@ reintroduces the same starvation through a slow socket.
 | `dc who <ch>` | group chat name + every recipient (`id @username global_name`) |
 | `dc members <guild_id>` | server members: `id nick @username global_name` (see caveat below) |
 | `dc mutual <user_id>` | servers you share with that user — only the shared ones come back |
+| `dc friends [needle]` | accepted friends: `id @username display_name` |
+| `dc friend <name\|id>` | nickname / @username / display name / id → `id <@id>` |
+| `dc nick [alias [name\|id]]` | local alias map in `~/.dc_nicks.json`; bare lists them |
 | `dc guildsfull <guild_id>` | every channel in the server, unfiltered, with numeric type |
 | `dc search <ch> "text"` | server-side index search: up to 25 matches from anywhere in history |
 | `dc search guild:<gid> "text" --author <uid>` | same, whole server, narrowed to one person |

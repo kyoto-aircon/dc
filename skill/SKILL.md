@@ -58,6 +58,9 @@ CDP-sourced token is re-read from CDP. Never pass `--token` — argv is logged.
 
 ```
 dc me                                      who the token is
+dc friends [needle]                        friend list: id @username display name
+dc friend <name|id>                        nickname/@username/display name -> id + mention
+dc nick [alias [name|id]]                  local aliases; bare `dc nick` lists them
 dc guilds                                  servers: id + name
 dc channels <guild_id> [needle]            that server's channels
 dc guildsfull <guild_id>                   every channel, unfiltered, with type
@@ -90,6 +93,21 @@ Flags: `--json` (one compact JSON line), `--fresh` (bypass the 30 s cache), `--d
 `--json` rows on `read` carry `id`, `author`, `author_id`, `content`, `body`
 (embeds/attachments folded in), `ts`, `attachments[]` (`filename`, `url`, `size`,
 `content_type`) and `quoted`. That is the whole intake for any file-driven task.
+
+### People: names, nicknames, mentions
+
+`dc friends` lists every accepted friend as `id @username display-name`; pass a needle to
+filter (`dc friends levi`). `dc friend <name>` resolves a nickname, `@username`, display
+name or raw id to a user id and prints the ready-made `<@id>` mention — exact match beats
+prefix beats substring, and an ambiguous needle errors with the candidates instead of
+picking one. Aliases you invent live in `~/.dc_nicks.json`: `dc nick levi <id>` sets one,
+`dc nick` lists them.
+
+`send` and `reply` expand `@alias` and `@displayname` into real mentions before posting,
+so `dc send <ch> "yo @levi check this"` arrives as `yo <@114842…> check this`. Only exact
+hits expand — `@everyone`/`@here` are left alone, and an unknown `@word` passes through as
+plain text rather than being dropped. `--dry-run` shows the expanded content, which is the
+cheap way to confirm before posting.
 
 ### Live conversation loop
 
