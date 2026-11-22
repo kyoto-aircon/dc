@@ -74,6 +74,9 @@ reintroduces the same starvation through a slow socket.
 | `dc attach <ch> <abs_path> [caption]` | upload a file (multipart) with an optional caption |
 | `dc del <ch> <msg_id>` | delete own message |
 | `dc poll <ch> --since <id>` | messages after id, for agent loops |
+| `dc who <ch>` | group chat name + every recipient (`id @username global_name`) |
+| `dc members <guild_id>` | server members: `id nick @username global_name` (see caveat below) |
+| `dc typing <ch>` | fire one typing indicator without posting anything |
 
 `--json` returns one compact JSON line. On `read` the rows carry `id`, `author`,
 `content`, `body` (rendered, embeds/attachments folded in), `ts`, `attachments`
@@ -84,6 +87,30 @@ handle for anything that needs to download what someone posted. `--dry-run` on
 `<ch>` accepts a numeric id, `me` (first DM), or a case-insensitive substring of a
 DM/group name - so `dc read molls -n 5` works. **Server channels need the id
 first**: `dc guilds` → `dc channels <guild_id> die-nacht` → `dc read <channel_id>`.
+
+**Flags:** `--fresh` bypasses the cache, `--json` returns the row objects, `--dry-run`
+prints the payload, `--type` shows a typing indicator before `send`/`reply` (pauses
+~260ms + 34ms/char + jitter, capped 6s, so the indicator outlives short posts), and
+`--before <message_id>` pages backwards past the newest 100 messages.
+
+## Paging back, and finding people
+
+`dc read -n 100` is a window, not an archive, and Discord offers no search endpoint for
+group DMs — `--before` is the only way to look further back:
+
+```
+dc read <ch> -n 100 --json --before <oldest_id_you_have>   # oldest id is in the output
+```
+
+Each page is one REST call (~0.4s) and paginated reads skip the cache, so page two or
+three at a time rather than in a loop of ten; a bash loop of six pages overran a 400s
+tool budget.
+
+**Who is in this chat:** `dc who <ch>` prints the group name plus every recipient with
+id, username and display name — this is the reliable way to resolve a nickname like
+`obeymybabay` to an id for `@mentions`. `dc members <guild>` exists but comes back empty
+on a user token without the guild-members intent; for servers, harvest author ids from
+`read` output instead.
 
 ## Uploads
 
@@ -133,6 +160,10 @@ Set `DISCORD_TOKEN` in the environment instead of `--token`: argv is logged.
 
 ## Behaviour worth knowing
 
+- **A call that dies while the binary is being replaced may still have sent.** Rebuilding
+  swaps `~/.local/bin/dc.exe` under running clients; a send can exit `127` or
+  `connection forcibly closed` *after* the POST landed. Read the channel before retrying,
+  and `dc del <ch> <id>` the duplicate if you already retried.
 - 429 is retried in-process using `retry_after`, capped at 10s, 3 attempts.
 - The desktop Chrome `User-Agent` is mandatory - omitting it returns `403` from Cloudflare.
 - `reply` sends `message_reference: {message_id, channel_id}`, so the quote is exact;
