@@ -1,7 +1,7 @@
 ---
 name: dc-cli
-description: "Use when driving Discord with the dc CLI binary."
-version: 1.1.0
+description: "Use when driving Discord with the dc CLI binary. CLI only; the dc mcp server is a separate surface and is not covered here."
+version: 1.2.0
 author: Hermes
 license: MIT
 platforms: [linux, macos, windows]
@@ -20,6 +20,11 @@ daemon. No browser automation, no screenshots, no mouse: reads come back as text
 sends take a channel id and print the created message id, replies quote an exact
 message. It is the fast path for anything that reads or writes Discord; the DOM path
 in `discord-dom-driving` is the fallback for when no token can be resolved.
+
+Scope: this manual is CLI-only. It documents the `dc` binary and its loopback
+daemon and nothing else. The MCP server (`dc mcp`, ROADMAP.md Phase 2) is a
+separate surface that will get its own documentation; if you are reaching Discord
+through MCP tool calls instead of shell commands, this file does not apply.
 
 Measured on this machine (Sydney, API in the US): cached read **29-34 ms**, 10
 concurrent cached reads **74 ms median**, `send` **~535 ms**, `--fresh` read
