@@ -367,3 +367,44 @@ dc profile status clear                           custom_status: null
   `discord_profile_*` customisation group (9 tools) as pure `ToolSpec` data — name,
   description, JSON input schema, and an executable argv mapping (`ToolSpec::to_argv`).
   Phase 2/6 register these; the customisation group is gated in Phase 6.
+
+## Phase 6 — MCP policy matrix
+
+`[mcp]` in dc.toml is now a full policy matrix, enforced SERVER-SIDE by `dc mcp`: a
+disabled tool is absent from `tools/list` and uncallable, not merely discouraged.
+Zero-config (no `[mcp]`) enables everything, identical to v0.
+
+```toml
+[mcp]
+enabled = true                # v0 kill switch (default true)
+read = true                   # group toggles, all default true:
+write = true                  #   read / write / customisation / admin
+customisation = true
+admin = true
+allowed_accounts = ["work"]   # optional; absent = all accounts allowed
+
+[mcp.tools.discord_profile_status]   # per-tool overrides; enabled beats the
+enabled = true                       # group toggle in both directions
+dry_run_default = true               # default for the tool's dry_run input
+read_only = false                    # annotation overrides (readOnlyHint)
+destructive = false                  # (destructiveHint)
+```
+
+- Group toggles remove every tool of that group: `customisation = false` takes out all
+  nine `discord_profile_*` tools; the read/write groups cover the v0 surface, and
+  `admin` covers the read-only `discord_accounts` tool (`dc accounts` — ids, notes,
+  live identity, never tokens).
+- Per-tool `enabled = false` removes exactly that tool. Example: customisation off
+  entirely except `profile.status` — `[mcp] customisation = false` plus
+  `[mcp.tools.discord_profile_status] enabled = true`.
+- `dry_run_default` applies only to the named tool: `[mcp.tools.discord_send]
+  dry_run_default = false` makes that one tool post by default while `discord_reply`
+  still dry-runs. Write-side tools (send/reply and all profile writes) default to
+  dry-run ON.
+- Every tool accepts an optional `"account": "<id>"` input. When
+  `[mcp] allowed_accounts` is set, a call naming any other account fails with a tool
+  error; allowed calls ride the v2 daemon envelope for that account. No `account`
+  passed = v0 behavior. The account param is an id, never a token — no tool path can
+  reach one.
+
+Details: README.md "MCP server" and ROADMAP.md Phase 6.
