@@ -408,3 +408,35 @@ destructive = false                  # (destructiveHint)
   reach one.
 
 Details: README.md "MCP server" and ROADMAP.md Phase 6.
+
+## Hardening pass — MCP surface, profile, parity (post-Phase-6 fixes)
+
+- MCP argv mapping is injection-proof: any tool argument value starting with `--` is a
+  tool error (single leading `-` is fine), so `discord_send {"text": "--account=work"}`
+  cannot smuggle a flag into the daemon argv. Unknown fields on the
+  `discord_profile_*` tools are rejected too, and a non-boolean `dry_run` is a tool
+  error instead of a silent default.
+- `discord_profile_set_avatar` / `discord_profile_set_banner` on the MCP surface take
+  **https:// URLs only** — local paths and `http://` are CLI-only, so no local file
+  path is ever exposed to an MCP host. The CLI keeps local paths.
+- `[mcp] allowed_accounts`, when set, now requires an explicit `"account"` on every
+  call: omitting it fails with `account required when [mcp] allowed_accounts is set`
+  instead of silently running on the implicit default. (The note above about
+  "no account passed = v0 behavior" only holds when the list is absent.)
+- `[mcp]` config is strict: a non-table `[mcp]` (`mcp = false`, `mcp = "off"`) is a
+  config error, and unknown keys in `[mcp]` / `[mcp.tools.<name>]` are config errors
+  naming the key (e.g. `enabeld` fails loudly).
+- `tools/list` supports offset-cursor pagination (page size 50, opaque cursor).
+- `dc profile set avatar|banner` (CLI): the source is a local path or an `https://`
+  URL; plain `http://` is refused everywhere (MCP surface: `https://` only, see above).
+  Remote and local input are capped at 25 MB with a clean error on excess. Decoding
+  runs under limits (8192 px/side, 64 MiB alloc) so a decompression bomb errors at
+  decode. `--dry-run` on an image write never fetches or decodes — it prints the
+  request with a placeholder payload. `--expire` is checked arithmetic capped at
+  one year.
+- `dc after <ch> <id> --before <id>` validates `--before` as a snowflake and
+  percent-encodes it. The rate limiter prefers `X-RateLimit-Reset-After`; the epoch
+  `X-RateLimit-Reset` may only extend the wait, clamped to 60 s (clock-skew proof).
+- Note: `--emoji` / `--expire` work end-to-end today — the shared arg parser in
+  `main.rs` forwards unknown dash-flags into `rest` (since Phase 3), so the earlier
+  caveat in the Phase 4 section is stale.

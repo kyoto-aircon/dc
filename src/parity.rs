@@ -174,6 +174,30 @@ pub fn bucket_blocked(remaining: i64, reset_in: Option<Duration>) -> Option<Dura
     }
 }
 
+/// Pure: merge the two reset hints into one wait until the window lapses.
+/// `X-RateLimit-Reset-After` is authoritative (relative, immune to clock
+/// skew). The epoch `X-RateLimit-Reset` may only EXTEND the wait — a skewed
+/// server clock (epoch in the past) must never shorten the window — and the
+/// extension is clamped to `MAX_RETRY_WAIT`, so a bogus far-future epoch
+/// cannot park the bucket. Returns None when neither hint is present.
+pub fn merge_reset_wait(
+    reset_after: Option<Duration>,
+    reset_epoch: Option<f64>,
+    now_secs: f64,
+) -> Option<Duration> {
+    let mut wait = reset_after;
+    if let Some(ep) = reset_epoch {
+        if ep > now_secs {
+            let ext = Duration::from_secs_f64(ep - now_secs).min(MAX_RETRY_WAIT);
+            wait = Some(match wait {
+                Some(w) if w >= ext => w,
+                _ => ext,
+            });
+        }
+    }
+    wait
+}
+
 // ------------------------------------------------------------------ limiter
 
 /// Per-account rate limiter. Lives in `Ctx`, so a later multi-account phase
@@ -319,17 +343,14 @@ impl Limiter {
         if let Some(rem) = info.remaining {
             w.remaining = rem as i64;
         }
-        if let Some(ra) = info.reset_after {
-            w.reset_at = Some(now + ra);
-        }
-        if let Some(ep) = info.reset_epoch {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            if ep > now_secs {
-                w.reset_at = Some(now + Duration::from_secs_f64(ep - now_secs));
-            }
+        // reset-after is authoritative; the epoch hint may only extend the
+        // wait, clamped to MAX_RETRY_WAIT (clock-skew hardening)
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if let Some(wait) = merge_reset_wait(info.reset_after, info.reset_epoch, now_secs) {
+            w.reset_at = Some(now + wait);
         }
         if let Some(d) = wait_429 {
             w.remaining = 0;
@@ -833,6 +854,18 @@ fn cmd_esend(a: &Args, st: &mut State, out: &mut Vec<String>) -> Result<(), Stri
     post_message(a, st, &ch, Value::Object(payload), out)
 }
 
+/// Pure: the `dc after` query URL. The `--before` value is validated as a
+/// snowflake cursor and url-encoded before it lands in the query string.
+fn after_url(ch: &str, after: u128, want: usize, before: Option<&str>) -> Result<String, String> {
+    let mut url = format!("/channels/{ch}/messages?limit={want}&after={after}");
+    if let Some(b) = before {
+        let cur = parse_cursor(b)
+            .ok_or_else(|| format!("bad --before cursor {b:?} (want a message id)"))?;
+        url.push_str(&format!("&before={}", urlenc(&cur.to_string())));
+    }
+    Ok(url)
+}
+
 /// `dc after <ch> <after-id> [-n N] [--before id]` — page forward through
 /// history (the positional-cursor counterpart of `read --before`; a global
 /// `--after` flag on `read` is requested from the Phase 1 worker).
@@ -842,10 +875,7 @@ fn cmd_after(a: &Args, st: &mut State, out: &mut Vec<String>) -> Result<(), Stri
     let cur = parse_cursor(after)
         .ok_or_else(|| format!("bad after cursor {after:?} (want a message id)"))?;
     let want = a.n.clamp(1, 100);
-    let mut url = format!("/channels/{ch}/messages?limit={want}&after={cur}");
-    if let Some(b) = &a.before {
-        url.push_str(&format!("&before={b}"));
-    }
+    let url = after_url(&ch, cur, want, a.before.as_deref())?;
     let msgs = st.ctx.call("GET", &url, None)?;
     let mut list = msgs.as_array().cloned().unwrap_or_default();
     list.reverse();
@@ -1230,6 +1260,87 @@ mod tests {
         );
         assert_eq!(bucket_blocked(0, None), Some(Duration::ZERO));
         assert_eq!(bucket_blocked(-1, None), Some(Duration::ZERO));
+    }
+
+    // fix: clock-skew hardening — reset-after wins; the epoch may only extend,
+    // clamped to MAX_RETRY_WAIT
+    #[test]
+    fn merge_reset_wait_prefers_reset_after_and_clamps_epoch() {
+        // reset-after alone
+        assert_eq!(
+            merge_reset_wait(Some(Duration::from_secs(5)), None, 100.0),
+            Some(Duration::from_secs(5))
+        );
+        // epoch alone (server ahead): wait = epoch delta
+        assert_eq!(
+            merge_reset_wait(None, Some(150.0), 100.0),
+            Some(Duration::from_secs(50))
+        );
+        // epoch far in the future (skewed/bogus): extension clamped to 60 s
+        assert_eq!(
+            merge_reset_wait(Some(Duration::from_secs(5)), Some(100_000.0), 100.0),
+            Some(MAX_RETRY_WAIT)
+        );
+        // a large reset-after is NOT shortened by a clamped epoch
+        assert_eq!(
+            merge_reset_wait(Some(Duration::from_secs(90)), Some(100_000.0), 100.0),
+            Some(Duration::from_secs(90))
+        );
+        // epoch in the past (local clock ahead of server) never shortens
+        assert_eq!(
+            merge_reset_wait(Some(Duration::from_secs(5)), Some(40.0), 100.0),
+            Some(Duration::from_secs(5))
+        );
+        // epoch in the past, no reset-after -> no wait
+        assert_eq!(merge_reset_wait(None, Some(40.0), 100.0), None);
+        // neither hint
+        assert_eq!(merge_reset_wait(None, None, 100.0), None);
+    }
+
+    #[test]
+    fn limiter_observe_merges_reset_hints_without_parking_on_skew() {
+        let lim = Limiter::new();
+        let route = "GET /channels/2/messages";
+        // server clock 1 h ahead: epoch says +3600s, reset-after says 2s.
+        // Old code parked the window for an hour; the merged wait must be 60s max.
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        lim.observe(
+            route,
+            &h(&[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", "2"),
+                ("x-ratelimit-reset", &(now_secs + 3600.0).to_string()),
+            ]),
+            200,
+            "",
+        );
+        let w = lim.check_window(route).unwrap();
+        assert!(
+            w <= MAX_RETRY_WAIT,
+            "skewed epoch parked the bucket for {w:?}"
+        );
+        assert!(w > Duration::from_secs(1), "reset-after must still apply: {w:?}");
+    }
+
+    // fix: --before is validated as a cursor and url-encoded in `dc after`
+    #[test]
+    fn after_url_validates_and_encodes_before() {
+        assert_eq!(
+            after_url("123", 456, 10, None).unwrap(),
+            "/channels/123/messages?limit=10&after=456"
+        );
+        assert_eq!(
+            after_url("123", 456, 10, Some("999888777666555444")).unwrap(),
+            "/channels/123/messages?limit=10&after=456&before=999888777666555444"
+        );
+        // a non-cursor --before is a clean error, never spliced raw into the URL
+        let err = after_url("123", 456, 10, Some("999&limit=100")).unwrap_err();
+        assert!(err.contains("--before"), "{err}");
+        assert!(after_url("123", 456, 10, Some("abc")).is_err());
+        assert!(after_url("123", 456, 10, Some("12")).is_err(), "too short");
     }
 
     #[test]
