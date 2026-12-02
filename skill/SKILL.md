@@ -327,3 +327,43 @@ token_envfile = "/run/home-token"
 - Token references per account (`token_env` / `token_envfile` / `token_cmd`) resolve in memory at first use; literals in the file are still refused.
 - Daemon envelope is now v2: `{"argv":[...], "account":"work", "v":2}`. A v1 envelope (no `v`) with multiple accounts and no default gets a clean error, never a silent wrong-account reply; unknown account ids and `v` other than 2 are clean errors too.
 - Unknown dash-flags are no longer fatal: `dc profile status hi --emoji x` forwards `--emoji x` into the subcommand's positional args instead of exiting 2.
+
+## Phase 4 — profile customisation
+
+`dc profile` reads and writes the account's own profile over user-token REST. It is the
+most human-visible automation signal `dc` can produce: every write keeps `--dry-run`, and
+there are deliberately no bulk or batch subcommands — one field per call.
+
+```
+dc profile show                                   display name, pronouns, about, avatar/banner, accent, theme, custom status
+dc profile set display-name <text>                PATCH /users/@me  {global_name}
+dc profile set pronouns <text>                    PATCH /users/@me/profile  {pronouns}
+dc profile set about <text>                       PATCH /users/@me/profile  {bio}
+dc profile set avatar <path|url>                  PATCH /users/@me  {avatar: data URI}
+dc profile set banner <path|url>                  PATCH /users/@me/profile  {banner: data URI}
+dc profile set colors <#rrggbb> <dark|light>      accent_color on /profile + theme on /settings
+dc profile status <text> [--emoji e] [--expire 30m|1h|1d]
+dc profile status clear                           custom_status: null
+```
+
+- Endpoint mapping (API v9): display name and avatar are user-object fields, so they go to
+  `PATCH /users/@me`; pronouns, about (bio), banner and accent colour are profile fields, so
+  they go to `PATCH /users/@me/profile`; theme and custom status are user settings, so they go
+  to `PATCH /users/@me/settings`. `show` reads `GET /users/@me`, `GET /users/@me/profile` and
+  `GET /users/@me/settings`.
+- `--dry-run` on any write prints one JSON line per request — `dry_run`, `method`, `route`, an
+  `Authorization: <redacted>` header, and the payload with data URIs shrunk to a character
+  count — and sends nothing. Dry-run first on anything new.
+- Images: local path or http(s) URL, decoded with the `image` crate, longest side capped
+  (1024 px avatar, 1920 px banner, aspect preserved), re-encoded PNG, sent as
+  `data:image/png;base64,...`. Empty text (`set about ""`) clears a text field.
+- `--emoji` takes a unicode emoji or a custom `<:name:id>` / `<a:name:id>`; `--expire` takes
+  `30m` / `1h` / `1d` (bare number = minutes) and becomes `expires_at` in ISO 8601 UTC.
+  Both flags are parsed from the tokens after `dc profile`; note the shared arg parser in
+  `main.rs` currently rejects unknown dash-flags before they reach the profile parser, so
+  end-to-end use of these two flags lands with the Phase 1 parser change (unknown flags
+  forwarded to `rest`).
+- MCP hook for later phases: `profile::mcp_tool_defs()` in `src/profile.rs` exposes the
+  `discord_profile_*` customisation group (9 tools) as pure `ToolSpec` data — name,
+  description, JSON input schema, and an executable argv mapping (`ToolSpec::to_argv`).
+  Phase 2/6 register these; the customisation group is gated in Phase 6.
