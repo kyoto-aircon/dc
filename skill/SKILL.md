@@ -193,6 +193,25 @@ Deeper detail: `references/cli.md` (daemon internals, token path, failure modes)
 `references/timing.md` (latency budget), `references/typo-correction.md` (a
 search-then-walk correction loop built on `dc`).
 
+## Phase 2 — MCP (v0)
+
+`dc mcp` runs a stdio MCP server (rmcp) that is a thin client of the loopback daemon:
+each tool call becomes the same argv the CLI would send, and the daemon's reply text
+is the tool result. If no daemon is listening, `dc mcp` spawns one and retries, like
+the CLI. The token never crosses the MCP surface — tools never take or return it.
+
+Tool surface v0: `discord_me`, `discord_dms`, `discord_channels`, `discord_read`,
+`discord_find`, `discord_poll`, `discord_send`, `discord_reply`, `discord_del`,
+`discord_typing`. `serve`, `stop`, `watch` internals and `attach` are never exposed.
+Read tools carry `readOnlyHint`; `discord_del` carries `destructiveHint`.
+`discord_send`/`discord_reply` default to `dry_run: true` — pass `"dry_run": false`
+explicitly to post. `[mcp] enabled = false` in dc.toml disables the server (exit
+non-zero); the full `[mcp]` policy matrix is Phase 6.
+
+Consumers are rig-side agent profiles over stdio. Cloud agents cannot reach a
+loopback daemon; accepted, not worked around. Details: README.md "MCP server" and
+ROADMAP.md Phase 2.
+
 ## Phase 1 — config files
 
 `dc` reads an optional `dc.toml`. Search order, first hit wins: `--config <path>` >

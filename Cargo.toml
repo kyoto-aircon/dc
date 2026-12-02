@@ -7,3 +7,6 @@ edition = "2021"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 serde_json = "1"
 toml = "0.8"
+# phase 2: official MCP SDK, stdio server only (no chrono/base64 default features)
+rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
