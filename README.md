@@ -14,6 +14,7 @@ dc del <ch> <msg_id>                   delete own message
 dc poll <ch> --since <id>              only messages newer than id
 dc stop                                stop the daemon
 dc serve                               run the daemon (auto-spawned)
+dc mcp                                 stdio MCP server for agent hosts (Phase 2)
 ```
 
 `--json` on any command returns one compact JSON line. `--dry-run` on `send`/`reply`
@@ -164,6 +165,47 @@ Measured on a Sydney connection (Discord's API is in the US):
 The REST floor is distance, not code: `curl` TTFB to `/api/v9/users/@me` is 340-390ms
 cold from Sydney, and a warm connection only saves 50-70ms. Sub-100ms is only reachable
 for cached reads.
+
+## MCP server (`dc mcp`)
+
+`dc mcp` runs a stdio MCP server (official Rust SDK `rmcp`) for agent hosts. It is a
+thin client of the same loopback daemon: each tool call is mapped to the argv the CLI
+would send, forwarded as one JSON line to 127.0.0.1:8790, and the daemon's reply text
+becomes the tool result. If no daemon is listening, `dc mcp` spawns one and retries,
+exactly like the CLI. The token never crosses the MCP surface — tools never take or
+return it, and the daemon holds it.
+
+```toml
+# dc.toml — v0 honours only this switch (the full policy matrix is Phase 6)
+[mcp]
+enabled = true   # default; false makes `dc mcp` exit non-zero
+```
+
+Tool surface v0 (`serve`, `stop`, `watch` internals and `attach` are never exposed —
+local file paths stay off the MCP surface):
+
+| tool | maps to | hints |
+|---|---|---|
+| `discord_me` | `dc me` | read-only |
+| `discord_dms` | `dc dms [-n limit]` | read-only |
+| `discord_channels` | `dc channels <guild> [needle]` | read-only |
+| `discord_read` | `dc read <ch> [-n] [--fresh] [--before id]` | read-only |
+| `discord_find` | `dc find <ch> <needle>` | read-only |
+| `discord_poll` | `dc poll <ch> --since <id>` | read-only |
+| `discord_send` | `dc send <ch> <text>` | write, **dry_run defaults to true** |
+| `discord_reply` | `dc reply <ch> <msg_id> <text>` | write, **dry_run defaults to true** |
+| `discord_del` | `dc del <ch> <msg_id>` | write, **destructive** |
+| `discord_typing` | `dc typing <ch>` | write (typing indicator only) |
+
+`dry_run` defaults to `true` on `discord_send`/`discord_reply`: the tool returns the
+payload and posts nothing unless the caller explicitly passes `"dry_run": false`.
+Read-only tools carry `readOnlyHint: true`; `discord_del` carries `destructiveHint:
+true`, so hosts can pre-authorize reads and gate writes. Read tools default to
+`"json": true` output.
+
+Consumers: rig-side agent profiles connect over stdio (`dc mcp` as the server command
+in the host's MCP config). Cloud agents cannot reach a loopback daemon — that is
+accepted, not worked around.
 
 ## Agent skill
 
