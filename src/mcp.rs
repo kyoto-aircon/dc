@@ -75,7 +75,13 @@ impl ToolDef {
         let Some(default) = self.dry_run_default else {
             return (self.to_argv)(args);
         };
-        let eff = args.get("dry_run").and_then(Value::as_bool).unwrap_or(default);
+        // a non-boolean dry_run is an error, not a silent default
+        let eff = match args.get("dry_run") {
+            None | Some(Value::Null) => default,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "field 'dry_run' must be a boolean".to_string())?,
+        };
         let mut patched = args.clone();
         if let Some(o) = patched.as_object_mut() {
             o.insert("dry_run".to_string(), json!(eff));
@@ -290,7 +296,27 @@ fn customisation_tools() -> Vec<ToolDef> {
             // the registry is built once at server start (9 small structs)
             let spec: &'static profile::ToolSpec = Box::leak(Box::new(spec));
             let write = spec.name != "discord_profile_show";
+            // image tools accept https:// URLs ONLY on the MCP surface — local
+            // file paths (and plain http) stay CLI-only, so no local path is
+            // ever put on the MCP surface
+            let image_tool = matches!(
+                spec.name,
+                "discord_profile_set_avatar" | "discord_profile_set_banner"
+            );
             let mut input_schema = spec.input_schema.clone();
+            let mut description = spec.description;
+            if image_tool {
+                description = if spec.name == "discord_profile_set_avatar" {
+                    "Set the avatar from an https:// URL; decoded, resized and sent as a base64 data URI (PATCH /users/@me avatar). MCP surface: https URLs only — local paths are CLI-only."
+                } else {
+                    "Set the profile banner from an https:// URL; decoded, resized and sent as a base64 data URI (PATCH /users/@me/profile banner). MCP surface: https URLs only — local paths are CLI-only."
+                };
+                if let Some(props) = input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+                    if let Some(src) = props.get_mut("source") {
+                        *src = str_prop("https:// URL of the image (MCP surface: https only, local paths are CLI-only)");
+                    }
+                }
+            }
             if write {
                 if let Some(props) = input_schema.get_mut("properties").and_then(Value::as_object_mut) {
                     props.insert(
@@ -303,12 +329,24 @@ fn customisation_tools() -> Vec<ToolDef> {
             ToolDef {
                 name: spec.name,
                 group: ToolGroup::Customisation,
-                description: spec.description,
+                description,
                 read_only: !write,
                 destructive: false,
                 dry_run_default: if write { Some(true) } else { None },
                 input_schema,
-                to_argv: Arc::new(move |input| spec.to_argv(input)),
+                to_argv: Arc::new(move |input| {
+                    if image_tool {
+                        if let Some(s) = input.get("source").and_then(Value::as_str) {
+                            if !s.starts_with("https://") {
+                                return Err(format!(
+                                    "{}: 'source' must be an https:// URL on the MCP surface (local paths and http:// are CLI-only)",
+                                    spec.name
+                                ));
+                            }
+                        }
+                    }
+                    spec.to_argv(input)
+                }),
             }
         })
         .collect()
@@ -366,6 +404,38 @@ fn to_rmcp_tool(def: &ToolDef) -> RmcpTool {
     )
 }
 
+// ------------------------------------------------------- list_tools paging
+/// Page size for tools/list. The served list is small (20 tools), so one page
+/// covers the zero-config case; the cursor is the decimal offset of the next
+/// page (opaque to clients, per the MCP spec).
+const LIST_PAGE_SIZE: usize = 50;
+
+/// Pure offset-cursor pagination over the filtered tool list: returns the page
+/// and the next cursor (`None` on the last page). An unparseable cursor is an
+/// error, not a silent restart.
+fn paginate<T: Clone>(
+    items: &[T],
+    cursor: Option<&str>,
+    page_size: usize,
+) -> Result<(Vec<T>, Option<String>), String> {
+    let start = match cursor {
+        None => 0,
+        Some(c) => c
+            .parse::<usize>()
+            .map_err(|_| format!("invalid pagination cursor {c:?}"))?,
+    };
+    if start >= items.len() {
+        return Ok((Vec::new(), None));
+    }
+    let end = start.saturating_add(page_size).min(items.len());
+    let next = if end < items.len() {
+        Some(end.to_string())
+    } else {
+        None
+    };
+    Ok((items[start..end].to_vec(), next))
+}
+
 // ------------------------------------------------------------- argv mapping
 // All mappers are pure: JSON arguments in, the CLI argv out, or a validation
 // error. They never touch the network, the daemon, or the token.
@@ -388,19 +458,23 @@ fn check_keys(args: &Value, allowed: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Every caller-provided string that lands in argv goes through
+/// `profile::safe_argv_value`: values starting with `--` are rejected, so a
+/// tool argument can never inject a CLI flag (e.g. `--account=work`).
 fn req_str(args: &Value, key: &str) -> Result<String, String> {
-    args.get(key)
+    let s = args
+        .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| format!("field '{key}' is required and must be a non-empty string"))
+        .ok_or_else(|| format!("field '{key}' is required and must be a non-empty string"))?;
+    profile::safe_argv_value(key, s)
 }
 
-fn opt_str(args: &Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn opt_str(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => profile::safe_argv_value(key, s).map(Some),
+    }
 }
 
 fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
@@ -463,7 +537,7 @@ fn map_dms(args: &Value) -> Result<Vec<String>, String> {
 fn map_channels(args: &Value) -> Result<Vec<String>, String> {
     check_keys(args, &["guild", "needle"])?;
     let mut argv = vec!["channels".to_string(), req_str(args, "guild")?];
-    if let Some(needle) = opt_str(args, "needle") {
+    if let Some(needle) = opt_str(args, "needle")? {
         argv.push(needle);
     }
     Ok(argv)
@@ -604,8 +678,15 @@ fn channel_prop() -> Value {
 // ------------------------------------------------------------- config gate
 /// v0 gate: `[mcp] enabled` (default true). The full policy matrix (group
 /// toggles, per-tool overrides, allowed_accounts) lives in `mcp_policy`.
+/// A non-table `[mcp]` (e.g. `mcp = false` or `mcp = "off"`) is a config
+/// error — never silently enabled.
 pub fn mcp_enabled(mcp: &toml::Value) -> Result<bool, String> {
-    match mcp.get("enabled") {
+    let Some(t) = mcp.as_table() else {
+        return Err(
+            "dc: [mcp] must be a table (e.g. [mcp] enabled = false), not a scalar".to_string(),
+        );
+    };
+    match t.get("enabled") {
         None => Ok(true),
         Some(toml::Value::Boolean(b)) => Ok(*b),
         Some(_) => Err("dc: config key 'mcp.enabled' must be a boolean".to_string()),
@@ -674,20 +755,26 @@ impl ServerHandler for McpServer {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         // phase 6: apply mcp_policy to the tool list here — filter self.tools against
         // the [mcp] matrix (group toggles read/write/customisation/admin plus
         // [mcp.tools.<name>] enabled / dry_run_default / annotation overrides), so a
         // disabled tool is ABSENT from tools/list, not merely discouraged.
-        let tools = self
+        let tools: Vec<RmcpTool> = self
             .policy
             .filter_tools(self.tools.clone())
             .iter()
             .map(to_rmcp_tool)
             .collect();
-        Ok(ListToolsResult::with_all_items(tools))
+        // offset-cursor pagination over the filtered list
+        let cursor = request.and_then(|r| r.cursor);
+        let (page, next_cursor) = paginate(&tools, cursor.as_deref(), LIST_PAGE_SIZE)
+            .map_err(|e| ErrorData::invalid_params(e, None))?;
+        let mut out = ListToolsResult::with_all_items(page);
+        out.next_cursor = next_cursor;
+        Ok(out)
     }
 
     async fn call_tool(
@@ -1018,8 +1105,139 @@ mod tests {
         assert_eq!(mcp_enabled(&mcp_table("[mcp]\nenabled = false")), Ok(false));
         assert_eq!(mcp_enabled(&mcp_table("[mcp]\nenabled = true")), Ok(true));
         assert!(mcp_enabled(&mcp_table("[mcp]\nenabled = \"no\"")).is_err());
-        // non-table [mcp] falls back to the default rather than crashing
-        assert_eq!(mcp_enabled(&toml::Value::String("x".into())), Ok(true));
+        // non-table [mcp] is a config error, never silently enabled
+        assert!(mcp_enabled(&toml::Value::String("off".into())).is_err());
+        assert!(mcp_enabled(&toml::Value::Boolean(false)).is_err());
+        assert!(mcp_enabled(&toml::Value::Integer(0)).is_err());
+    }
+
+    // fix: no caller string may inject a `--flag` into the daemon argv
+    #[test]
+    fn flag_injection_is_rejected_in_every_mapper() {
+        // discord_send {text:"--account=work"} -> tool error
+        let err = map("discord_send", json!({"channel": "c", "text": "--account=work"})).unwrap_err();
+        assert!(err.contains("--"), "{err}");
+        // a single leading dash stays allowed
+        let argv = map("discord_send", json!({"channel": "c", "text": "- item"})).unwrap();
+        assert!(argv.contains(&"- item".to_string()), "{argv:?}");
+        // every other string field is guarded the same way
+        assert!(map("discord_read", json!({"channel": "--fresh"})).is_err());
+        assert!(map("discord_channels", json!({"guild": "g", "needle": "--json"})).is_err());
+        assert!(map("discord_find", json!({"channel": "c", "needle": "--x"})).is_err());
+        assert!(map("discord_typing", json!({"channel": "--dry-run"})).is_err());
+        // ids are numeric anyway, but the guard fires first and cleanly
+        assert!(map("discord_poll", json!({"channel": "c", "since": "--1"})).is_err());
+        // through argv_for (the served path) too
+        let tools = full_registry();
+        let send = tools.iter().find(|t| t.name == "discord_send").unwrap();
+        assert!(send
+            .argv_for(&json!({"channel": "c", "text": "--dry-run"}))
+            .is_err());
+        let about = tools
+            .iter()
+            .find(|t| t.name == "discord_profile_set_about")
+            .unwrap();
+        assert!(about.argv_for(&json!({"text": "--account=work"})).is_err());
+        let argv = about.argv_for(&json!({"text": "- ok"})).unwrap();
+        assert_eq!(argv, vec!["profile", "set", "about", "- ok", "--dry-run"]);
+    }
+
+    // fix: avatar/banner on the MCP surface take https:// URLs only
+    #[test]
+    fn image_tools_accept_https_only_on_mcp() {
+        let tools = full_registry();
+        for name in ["discord_profile_set_avatar", "discord_profile_set_banner"] {
+            let t = tools.iter().find(|t| t.name == name).unwrap();
+            let err = t.argv_for(&json!({"source": "/tmp/a.png"})).unwrap_err();
+            assert!(err.contains("https://"), "{name}: {err}");
+            let err = t.argv_for(&json!({"source": "http://x/a.png"})).unwrap_err();
+            assert!(err.contains("https://"), "{name}: {err}");
+            let base = if name.ends_with("avatar") { "avatar" } else { "banner" };
+            let argv = t
+                .argv_for(&json!({"source": "https://x/a.png"}))
+                .unwrap();
+            assert_eq!(
+                argv,
+                vec!["profile", "set", base, "https://x/a.png", "--dry-run"]
+            );
+            // the schema on the wire says https-only too
+            let src = t
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.get("source"))
+                .and_then(|s| s.get("description"))
+                .and_then(Value::as_str)
+                .unwrap();
+            assert!(src.contains("https"), "{name}: {src}");
+        }
+    }
+
+    // fix: a non-boolean dry_run is a tool error, not a silent default
+    #[test]
+    fn non_boolean_dry_run_is_an_error() {
+        let tools = full_registry();
+        let send = tools.iter().find(|t| t.name == "discord_send").unwrap();
+        assert!(send
+            .argv_for(&json!({"channel": "c", "text": "x", "dry_run": "yes"}))
+            .is_err());
+        assert!(send
+            .argv_for(&json!({"channel": "c", "text": "x", "dry_run": 1}))
+            .is_err());
+        // null counts as absent -> default
+        let argv = send
+            .argv_for(&json!({"channel": "c", "text": "x", "dry_run": Value::Null}))
+            .unwrap();
+        assert!(argv.iter().any(|a| a == "--dry-run"));
+        // customisation (ToolSpec) tools too
+        let status = tools
+            .iter()
+            .find(|t| t.name == "discord_profile_status")
+            .unwrap();
+        assert!(status.argv_for(&json!({"text": "hi", "dry_run": "no"})).is_err());
+    }
+
+    // fix: customisation tools reject unknown keys (strict, like v0)
+    #[test]
+    fn customisation_tools_reject_unknown_keys() {
+        let tools = full_registry();
+        let about = tools
+            .iter()
+            .find(|t| t.name == "discord_profile_set_about")
+            .unwrap();
+        let err = about.argv_for(&json!({"text": "hi", "bogus": 1})).unwrap_err();
+        assert!(err.contains("bogus"), "{err}");
+        let colors = tools
+            .iter()
+            .find(|t| t.name == "discord_profile_set_colors")
+            .unwrap();
+        assert!(colors
+            .argv_for(&json!({"accent_hex": "#ff0000", "theme": "dark", "extra": 1}))
+            .is_err());
+    }
+
+    // fix: tools/list offset-cursor pagination
+    #[test]
+    fn paginate_offset_cursor() {
+        let items: Vec<usize> = (0..120).collect();
+        let (p0, n0) = paginate(&items, None, 50).unwrap();
+        assert_eq!(p0.len(), 50);
+        assert_eq!(n0.as_deref(), Some("50"));
+        let (p1, n1) = paginate(&items, n0.as_deref(), 50).unwrap();
+        assert_eq!(p1[0], 50);
+        assert_eq!(n1.as_deref(), Some("100"));
+        let (p2, n2) = paginate(&items, n1.as_deref(), 50).unwrap();
+        assert_eq!(p2.len(), 20);
+        assert_eq!(n2, None);
+        // past the end: empty page, no cursor
+        let (p3, n3) = paginate(&items, Some("120"), 50).unwrap();
+        assert!(p3.is_empty() && n3.is_none());
+        // garbage cursor is an error
+        assert!(paginate(&items, Some("abc"), 50).is_err());
+        // the real registry fits in one page, cursor None (v0 behavior)
+        let reg: Vec<usize> = full_registry().iter().map(|_| 0).collect();
+        let (page, next) = paginate(&reg, None, LIST_PAGE_SIZE).unwrap();
+        assert_eq!(page.len(), reg.len());
+        assert_eq!(next, None);
     }
 
     // phase 6: the list_tools integration point — policy filter removes tools

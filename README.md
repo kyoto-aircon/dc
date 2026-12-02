@@ -39,8 +39,14 @@ Profile writes map to API v9 like this: display name and avatar are user-object 
 (`PATCH /users/@me/settings`). `dc profile show` reads all three GETs. Images are
 decoded with the `image` crate, capped on the longest side (1024 px avatar, 1920 px
 banner), re-encoded as PNG and sent as a base64 data URI. Profile-local flags
-`--emoji`/`--expire` are parsed after `dc profile`; they need the global arg parser to
-forward unknown flags through (see ROADMAP Phase 1).
+`--emoji`/`--expire` are parsed after `dc profile` (the global arg parser forwards
+unknown dash-flags into `rest`, so they work end-to-end). Image sources: a local path
+or an `https://` URL only — plain `http://` is refused — and both remote and local
+input are capped at 25 MB with a clean error on excess (no silent truncation). Decoding
+runs under `image::Limits` (8192 px per side, 64 MiB of allocations), so a decompression
+bomb fails at decode instead of OOMing. `--dry-run` on an image write prints the request
+with a placeholder payload and never fetches or decodes the source. `--expire` is
+checked arithmetic capped at one year.
 
 ## Parity commands (Phase 5)
 
@@ -69,7 +75,11 @@ dc block|unblock <id|name>                      block / unblock
 Embed options on `esend`/`ereply` are positional `key=value` tokens: `title=`,
 `desc=`, `color=#rrggbb`, `url=`, `footer=`, `image=`, `thumb=`, `field=Name:Value`,
 `fieldi=Name:Value` (inline); remaining tokens are the message content.
-All write-side commands honor `--dry-run`. See PARITY.md for the full
+All write-side commands honor `--dry-run`. `dc after` validates `--before` as a
+snowflake cursor and percent-encodes it into the query string. The rate limiter
+treats `X-RateLimit-Reset-After` as authoritative; the epoch `X-RateLimit-Reset`
+may only extend the wait, clamped to 60 s, so a skewed server clock cannot park
+a bucket. See PARITY.md for the full
 feature → command → endpoint table and non-goals.
 
 ## Install
@@ -306,6 +316,10 @@ return it, and the daemon holds it.
 enabled = true   # default; false makes `dc mcp` exit non-zero
 ```
 
+A non-table `[mcp]` (`mcp = false`, `mcp = "off"`) is a config error, not a silent
+enable, and unknown keys in `[mcp]` / `[mcp.tools.<name>]` are strict config errors
+that name the offender (a typo like `enabeld = true` fails loudly).
+
 Tool surface v0, plus the Phase 4 customisation group (`discord_profile_show`,
 `discord_profile_set_display_name` / `_pronouns` / `_about` / `_avatar` / `_banner` /
 `_colors`, `discord_profile_status`, `discord_profile_status_clear` — all writes
@@ -313,7 +327,14 @@ Tool surface v0, plus the Phase 4 customisation group (`discord_profile_show`,
 read-only; lists ids/notes/live identity, never tokens). Every tool takes an optional
 `"account": "<id>"` input routed via the v2 envelope (see `allowed_accounts` below).
 (`serve`, `stop`, `watch` internals and `attach` are never exposed — local file paths
-stay off the MCP surface):
+stay off the MCP surface). On the MCP surface the image tools
+`discord_profile_set_avatar` / `discord_profile_set_banner` accept **https:// URLs
+only** — local paths and `http://` are CLI-only. No tool argument may start with
+`--`: every mapper rejects a `--`-prefixed value with a tool error, so a tool call
+like `discord_send {"text": "--account=work"}` cannot inject a flag into the daemon
+argv (a single leading `-` is fine). A non-boolean `dry_run` is a tool error too.
+`tools/list` is offset-cursor paginated (page size 50; the cursor is opaque to
+clients).
 
 | tool | maps to | hints |
 |---|---|---|
@@ -348,8 +369,11 @@ write = true                   #   read / write / customisation / admin
 customisation = true
 admin = true
 allowed_accounts = ["work"]    # optional; absent = all accounts allowed.
-                               # A tool call naming an account outside this list
-                               # fails with a tool error.
+                               # When set, EVERY call must name an account: a call
+                               # naming an account outside this list fails with a
+                               # tool error, and a call with NO account fails with
+                               # "account required when [mcp] allowed_accounts is
+                               # set" (no silent implicit default).
 
 # per-tool overrides; a per-tool `enabled` beats its group toggle (both ways)
 [mcp.tools.discord_send]
