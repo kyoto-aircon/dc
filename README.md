@@ -95,6 +95,21 @@ avatar/banner data URIs — the first heavyweight dep, added in Phase 4). The CD
 websocket used for the optional browser-token path is hand-rolled on `TcpStream`, so no
 websocket crate.
 
+## Releases / CI
+
+CI runs `cargo build`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`
+on every push to master and every PR (`.github/workflows/ci.yml`).
+
+Important versions are semver tags `vX.Y.Z`. Pushing a tag publishes a GitHub
+Release (`.github/workflows/release.yml`): tests + clippy must pass, the tag must
+match `version` in `Cargo.toml`, and release binaries for Windows and Linux are
+attached with auto-generated notes. To cut one:
+
+```bash
+# bump version in Cargo.toml, commit, then:
+git tag v0.2.0 && git push origin v0.2.0
+```
+
 ## Token
 
 Resolution order, first hit wins:
