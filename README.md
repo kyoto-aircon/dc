@@ -27,8 +27,9 @@ cargo build --release
 # binary at target/release/dc (dc.exe on Windows)
 ```
 
-Two dependencies only: `ureq` (rustls TLS) and `serde_json`. The CDP websocket used for
-the optional browser-token path is hand-rolled on `TcpStream`, so no websocket crate.
+Three dependencies: `ureq` (rustls TLS), `serde_json`, and `toml` (config files). The CDP
+websocket used for the optional browser-token path is hand-rolled on `TcpStream`, so no
+websocket crate.
 
 ## Token
 
@@ -55,6 +56,87 @@ defaults (Helium, Chrome, Edge) don't fit.
 
 The token is read once, held in the daemon's memory, and never written, logged, or
 echoed on errors.
+
+## Configuration
+
+`dc` reads an optional TOML config file. Search order, first hit wins:
+
+1. `--config <path>` (overrides everything; a missing file is a hard error)
+2. `$DC_CONFIG` (full path; a missing file warns on stderr and the search continues)
+3. platform config dir: `%APPDATA%/dc/dc.toml` on Windows, else
+   `$XDG_CONFIG_HOME/dc/dc.toml` or `~/.config/dc/dc.toml`
+
+No file anywhere means built-in defaults, silently — zero-config behaviour is identical
+to before config files existed.
+
+Every setting resolves with the same precedence chain:
+
+```
+--flag  >  environment variable  >  config file  >  built-in default
+```
+
+| flag | env var | config key |
+|---|---|---|
+| `--config <path>` | `$DC_CONFIG` | — (selects the file itself) |
+| `--json` | `DC_JSON` | `[defaults] json` |
+| `--dry-run` | `DC_DRY_RUN` | `[defaults] dry_run` |
+| `--fresh` | `DC_FRESH` | `[defaults] fresh` |
+| `--type` | `DC_TYPE` | `[defaults] typing` |
+| `--timeout <secs>` | `DC_TIMEOUT` | `[defaults] timeout_secs` |
+| `-n <n>` | `DC_N` | `[defaults] n` |
+| `--width <n>` | `DC_WIDTH` | `[defaults] width` |
+| `--cdp <url>` | `DC_CDP` | `[defaults] cdp` |
+| `--since <id>` | `DC_SINCE` | `[defaults] since` |
+| `--before <id>` | `DC_BEFORE` | `[defaults] before` |
+| `--author <uid>` | `DC_AUTHOR` | `[defaults] author` |
+| `--listen <port>` | `DC_LISTEN` | `[daemon] port` |
+| `--idle <secs>` | `DC_IDLE` | `[daemon] idle_timeout_secs` |
+| — | `DC_CACHE_TTL` | `[defaults] cache_ttl_secs` |
+| — | `DC_AUTO_SPAWN` | `[daemon] auto_spawn` |
+| `--token <t>` | `$DISCORD_TOKEN` | `token_env` / `token_cmd` / `token_envfile` (references only, see below) |
+
+Boolean env vars accept `1/true/yes/on` and `0/false/no/off`. `DC_BROWSER` /
+`DC_BROWSER_PROFILE` are unchanged and not config-file keys.
+
+`[daemon]` also owns `port` (default 8790 — the loopback port the daemon binds and the
+client dials), `idle_timeout_secs` (600), and `auto_spawn` (true; when false, commands
+run in-process instead of spawning a daemon). The daemon binds 127.0.0.1 only, always.
+
+`[defaults] account` and the `[accounts.*]` / `[mcp]` sections are reserved for later
+phases: they parse without error, are ignored by the CLI, and stay reachable through
+the same loader.
+
+Token references in the config file (top level), resolved at runtime and held in memory
+only — first set wins:
+
+```toml
+token_env = "DISCORD_TOKEN"        # read this env var
+token_envfile = "/run/dc-token"    # file: raw token line, or KEY=value (DISCORD_TOKEN wins)
+token_cmd = "pass show discord"    # run this command, take stdout
+```
+
+A token literal in the file is refused: a `token = "..."` key, or any string value
+matching the Discord token shape, makes `dc` warn on stderr and exit with code 2. The
+offending value is never printed. Effective token order: `--token` → `$DISCORD_TOKEN` →
+`.env` → config reference → CDP.
+
+Example:
+
+```toml
+[daemon]
+port = 8790
+idle_timeout_secs = 600
+auto_spawn = true
+
+[defaults]
+json = false
+timeout_secs = 60
+n = 10
+width = 80
+cache_ttl_secs = 30
+
+token_env = "DISCORD_TOKEN"
+```
 
 ## Architecture
 
