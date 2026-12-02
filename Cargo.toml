@@ -6,3 +6,5 @@ edition = "2021"
 [dependencies]
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 serde_json = "1"
+# phase 4: decode/resize/encode for profile avatar/banner data URIs (first heavyweight dep)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
