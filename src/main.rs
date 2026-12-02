@@ -585,7 +585,7 @@ fn api_core(
                         }
                         return Err(format!(
                             "http {code} on {method} {path}: {}",
-                            &text[..text.len().min(200)]
+                            truncate_chars(&text, 200)
                         ));
                     }
                 }
@@ -696,15 +696,40 @@ fn typing_pause(text: &str) {
     std::thread::sleep(std::time::Duration::from_millis(base.min(6000)));
 }
 
+/// Uploads larger than this are refused before a single byte is read.
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Multipart boundary, unique per upload: process id plus an atomic counter, so a
+/// boundary never repeats within or across processes (a fixed boundary can be
+/// smuggled into file content and break the multipart framing).
+fn multipart_boundary() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("----dcBoundary{:x}-{:x}", std::process::id(), n)
+}
+
 /// POST a file as an attachment with an optional caption (multipart/form-data).
 fn upload(ctx: &mut Ctx, ch: &str, path: &str, caption: &str) -> Result<Value, String> {
     const CRLF: &str = "\r\n";
+    // stat first: an oversized file is a clean error BEFORE it is read into memory
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {path}"));
+    }
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "file {path} is {} bytes, over the {}MB upload limit",
+            meta.len(),
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        ));
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
     let name = std::path::Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file.png");
-    let boundary = "----dcBoundary7f3a";
+    let boundary = multipart_boundary();
     let payload = json!({ "content": caption }).to_string();
 
     let mut body: Vec<u8> = Vec::new();
@@ -729,6 +754,12 @@ fn upload(ctx: &mut Ctx, ch: &str, path: &str, caption: &str) -> Result<Value, S
         &format!("multipart/form-data; boundary={boundary}"),
         &body,
     )
+}
+
+/// First `n` chars of `s`. Byte slicing (`&s[..n]`) panics when `n` lands inside a
+/// multibyte UTF-8 char, which is exactly what an API error body can contain.
+fn truncate_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -871,6 +902,18 @@ fn need(a: &Args, i: usize) -> Result<&str, String> {
         .get(i)
         .map(|s| s.as_str())
         .ok_or_else(|| format!("missing argument {}", i + 1))
+}
+
+/// A message id must be a snowflake (all digits, >= 15 chars) — refuse anything
+/// else before it is interpolated into a route.
+fn check_mid(mid: &str) -> Result<(), String> {
+    if mid.len() >= 15 && mid.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid message id {mid:?} (expected a numeric snowflake)"
+        ))
+    }
 }
 
 /// `~/.dc_nicks.json` — local alias map, alias -> user id.
@@ -1573,8 +1616,15 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         }
         "typing" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
-            show_typing(&mut st.ctx, &ch);
-            out.push("typing".to_string());
+            if a.dry_run {
+                out.push(
+                    json!({"dry_run": true, "method": "POST", "route": format!("/channels/{ch}/typing"), "channel": ch})
+                        .to_string(),
+                );
+            } else {
+                show_typing(&mut st.ctx, &ch);
+                out.push("typing".to_string());
+            }
         }
         "send" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
@@ -1656,12 +1706,20 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         "del" => {
             let ch = resolve_channel(&mut st.ctx, need(a, 0)?)?;
             let mid = need(a, 1)?.to_string();
-            st.ctx
-                .call("DELETE", &format!("/channels/{ch}/messages/{mid}"), None)?;
-            if a.json {
-                out.push(json!({"deleted": mid}).to_string());
+            check_mid(&mid)?;
+            if a.dry_run {
+                out.push(
+                    json!({"dry_run": true, "method": "DELETE", "route": format!("/channels/{ch}/messages/{mid}"), "message": mid})
+                        .to_string(),
+                );
             } else {
-                out.push(format!("deleted {mid}"));
+                st.ctx
+                    .call("DELETE", &format!("/channels/{ch}/messages/{mid}"), None)?;
+                if a.json {
+                    out.push(json!({"deleted": mid}).to_string());
+                } else {
+                    out.push(format!("deleted {mid}"));
+                }
             }
         }
         "watch" => {
@@ -1724,6 +1782,37 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
 }
 
 // -------------------------------------------------------------------- daemon
+/// Remove `--account` / `--token` (both `--flag value` and `--flag=value` forms)
+/// from an argv vector. Daemon-side, argv must never carry security-relevant
+/// flags: routing comes from the envelope's `account` field only and the token
+/// from the envelope's `token` field only, so a flag smuggled inside argv (e.g.
+/// through the MCP surface) can never reroute a request or inject a token.
+fn strip_security_flags(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--account" || a == "--token" {
+            i += 2; // the flag and its separate value
+            continue;
+        }
+        if a.starts_with("--account=") || a.starts_with("--token=") {
+            i += 1;
+            continue;
+        }
+        out.push(argv[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Lock a mutex even when a previous holder panicked while holding it: a
+/// poisoned daemon must keep serving (the shared state is a cache, not a
+/// transaction), so the guard is recovered instead of propagating the poison.
+fn lock_tolerant<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn serve(argv: Vec<String>) {
     let a = parse_args(argv.clone());
     let listener = match TcpListener::bind(("127.0.0.1", a.listen)) {
@@ -1758,7 +1847,7 @@ fn serve(argv: Vec<String>) {
                 std::thread::spawn(move || handle_conn(stream, s, ac, i, port));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let since = *idle.lock().unwrap();
+                let since = *lock_tolerant(&idle);
                 if since.elapsed() > Duration::from_secs(a.idle) {
                     return;
                 }
@@ -1790,7 +1879,7 @@ fn watch_loop(
     let since: u128 = since_raw.parse().unwrap_or(0);
 
     let ch = {
-        let mut g = shared.lock().map_err(|_| "state poisoned".to_string())?;
+        let mut g = lock_tolerant(shared);
         let st = accts.ensure(&mut g, target);
         accounts::ensure_token(st, ra, accts, target, envelope_tok)?;
         resolve_channel(&mut st.ctx, need(ra, 0)?)?
@@ -1798,7 +1887,7 @@ fn watch_loop(
     let deadline = Instant::now() + Duration::from_secs(ra.timeout);
     loop {
         let fresh = {
-            let mut g = shared.lock().map_err(|_| "state poisoned".to_string())?;
+            let mut g = lock_tolerant(shared);
             let st = accts.ensure(&mut g, target);
             st.refresh(&ch, Duration::from_millis(1500))?;
             let list = st.cached(&ch);
@@ -1855,7 +1944,7 @@ fn handle_conn(
     if BufReader::new(cloned).read_line(&mut line).is_err() || line.trim().is_empty() {
         return;
     }
-    *idle.lock().unwrap() = Instant::now();
+    *lock_tolerant(&idle) = Instant::now();
     let req: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
         Err(_) => {
@@ -1882,18 +1971,18 @@ fn handle_conn(
 ", json!({"ok": false, "err": e})).as_bytes());
         return;
     }
-    let mut ra = parse_args(env.argv.clone());
+    // security: strip --account/--token (and their =value forms) from argv
+    // BEFORE parse_args — daemon-side routing uses ONLY the envelope's "account"
+    // field and tokens ONLY the envelope's "token" field, so flags smuggled in
+    // argv can never reroute a request or inject a token
+    let clean_argv = strip_security_flags(&env.argv);
+    let mut ra = parse_args(clean_argv);
     ra.listen = listen;
 
-    // phase 3 routing: the envelope's "account" wins, then a --account flag
-    // inside argv; the pure decision never falls back silently
-    let requested = env
-        .account
-        .clone()
-        .or_else(|| accounts::account_flag_in_argv(&env.argv))
-        .or_else(|| ra.account.clone());
+    // phase 3 routing: the envelope's "account" field is the ONLY routing input;
+    // the pure decision never falls back silently (unknown/ambiguous = clean error)
     let target = match accounts::route_account(
-        requested.as_deref(),
+        env.account.as_deref(),
         &accts.ids(),
         accts.explicit_default(),
     ) {
@@ -1912,10 +2001,7 @@ fn handle_conn(
             Err(e) => json!({"ok": false, "err": e}),
         }
     } else {
-        let mut guard = match shared.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+        let mut guard = lock_tolerant(&shared);
         // phase 3: run against the routed account's own State only
         let st = accts.ensure(&mut guard, &target);
         if let Err(e) = accounts::ensure_token(st, &ra, &accts, &target, env.token.as_deref()) {
@@ -1924,9 +2010,12 @@ fn handle_conn(
 ").as_bytes());
             return;
         }
-        match execute(&ra, st) {
-            Ok(o) => json!({"ok": true, "out": o}),
-            Err(e) => json!({"ok": false, "err": e}),
+        // a panic in execute must not kill the connection thread (and through it
+        // poison the shared mutex): catch it and answer with a clean error reply
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&ra, st))) {
+            Ok(Ok(o)) => json!({"ok": true, "out": o}),
+            Ok(Err(e)) => json!({"ok": false, "err": e}),
+            Err(_) => json!({"ok": false, "err": "internal panic"}),
         }
     };
     let _ = stream.write_all(format!("{reply}\n").as_bytes());
@@ -2049,7 +2138,12 @@ fn main() {
     let env_tok = accounts::client_token(&a, &cfg);
     let account = a.account.clone();
 
-    match daemon_roundtrip(&argv, a.listen, env_tok.as_deref(), account.as_deref()) {
+    // the envelope carries token/account as dedicated fields; the argv copy sent
+    // to the daemon is stripped of --token/--account so a raw secret from the
+    // command line never rides inside the envelope argv (the local `a`, parsed
+    // from the raw argv, is unaffected and keeps working in-process)
+    let daemon_argv = strip_security_flags(&argv);
+    match daemon_roundtrip(&daemon_argv, a.listen, env_tok.as_deref(), account.as_deref()) {
         Ok(out) => {
             println!("{out}");
             return;
@@ -2068,7 +2162,7 @@ fn main() {
             let deadline = Instant::now() + Duration::from_millis(600);
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
-                match daemon_roundtrip(&argv, a.listen, env_tok.as_deref(), account.as_deref()) {
+                match daemon_roundtrip(&daemon_argv, a.listen, env_tok.as_deref(), account.as_deref()) {
                     Ok(out) => {
                         println!("{out}");
                         return;
@@ -2175,5 +2269,182 @@ mod tests {
         let a = parse_args(vec!["me".into()]);
         assert_eq!(a.account, None);
         assert!(!a.account_set);
+    }
+
+    fn test_state() -> State {
+        State::new(Ctx::new(String::new(), CDP.to_string()), Duration::from_secs(30))
+    }
+
+    // --- fix: truncate_chars (byte-boundary panic on error bodies) ---
+
+    #[test]
+    fn truncate_chars_never_splits_a_multibyte_char() {
+        let s = format!("{}é{}", "a".repeat(199), "tail");
+        let t = truncate_chars(&s, 200);
+        assert_eq!(t.chars().count(), 200);
+        assert!(t.ends_with('é'));
+        assert_eq!(t.len(), 199 + 2); // é is 2 bytes: byte slicing at 200 would panic
+        assert_eq!(truncate_chars("short", 200), "short");
+        assert_eq!(truncate_chars("", 5), "");
+    }
+
+    // --- fix: upload size cap + dynamic multipart boundary ---
+
+    #[test]
+    fn multipart_boundary_is_unique_per_call_and_header_safe() {
+        let b1 = multipart_boundary();
+        let b2 = multipart_boundary();
+        assert!(b1.starts_with("----dcBoundary"));
+        assert!(b1.contains(&format!("{:x}", std::process::id())));
+        assert_ne!(b1, b2, "boundary must differ across calls");
+        assert!(b1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    }
+
+    // --- fix: daemon argv stripping (security flags never route daemon-side) ---
+
+    #[test]
+    fn strip_security_flags_removes_account_and_token_in_all_forms() {
+        let argv: Vec<String> = [
+            "send", "1", "hi", "--account", "work", "--account=home", "--token", "SECRET",
+            "--token=xyz", "--dry-run", "--timeout", "5", "--json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let clean = strip_security_flags(&argv);
+        assert_eq!(clean, vec!["send", "1", "hi", "--dry-run", "--timeout", "5", "--json"]);
+        let a = parse_args(clean);
+        assert_eq!(a.account, None, "smuggled --account must not survive stripping");
+        assert_eq!(a.token, None, "smuggled --token must not survive stripping");
+        assert!(a.dry_run && a.json);
+        assert_eq!(a.timeout, 5);
+        // trailing flag with no value is dropped too
+        assert_eq!(strip_security_flags(&["me".into(), "--token".into()]), vec!["me".to_string()]);
+        // lookalike flags are preserved
+        assert_eq!(
+            strip_security_flags(&["--tokenfoo".into(), "x".into()]),
+            vec!["--tokenfoo".to_string(), "x".to_string()]
+        );
+    }
+
+    #[test]
+    fn smuggled_argv_account_flag_cannot_route_daemon_side() {
+        let ids = vec!["home".to_string(), "work".to_string()];
+        // envelope without an account, argv smuggled with --account=work: after
+        // stripping there is no account input at all, so the safe routing rule
+        // applies (two configured accounts, no default -> clean ambiguity error)
+        let env = accounts::parse_envelope(&json!({"argv": ["send", "1", "hi", "--account=work"], "v": 2})).unwrap();
+        let clean = strip_security_flags(&env.argv);
+        let a = parse_args(clean);
+        assert_eq!(a.account, None);
+        assert!(
+            accounts::route_account(env.account.as_deref(), &ids, None).is_err(),
+            "the smuggled flag must not pick an account"
+        );
+        // the envelope's own "account" field still routes, even against the smuggle
+        let env2 = accounts::parse_envelope(&json!({"argv": ["send", "1", "hi", "--account=work"], "account": "home", "v": 2})).unwrap();
+        assert_eq!(
+            accounts::route_account(env2.account.as_deref(), &ids, None).unwrap(),
+            "home"
+        );
+    }
+
+    #[test]
+    fn daemon_envelope_argv_never_carries_secrets() {
+        // main() sends the daemon a stripped copy: token/account ride as fields
+        let argv: Vec<String> = ["send", "1", "hi", "--token", "SECRET_VALUE", "--token=abc", "--account=work"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let body = accounts::build_envelope(&strip_security_flags(&argv), Some("field-tok"), Some("work"));
+        let s = body.to_string();
+        assert!(!s.contains("SECRET_VALUE") && !s.contains("abc"));
+        assert!(!s.contains("--token") && !s.contains("--account"));
+        assert_eq!(body["argv"], json!(["send", "1", "hi"]));
+        assert_eq!(body["token"], "field-tok");
+        assert_eq!(body["account"], "work");
+    }
+
+    #[test]
+    fn ensure_token_uses_envelope_token_and_never_ra_token() {
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _g = ENV_LOCK.lock().unwrap();
+        let saved = std::env::var("DISCORD_TOKEN").ok();
+        std::env::set_var("DISCORD_TOKEN", "env-resolved-secret");
+
+        let accts = accounts::Accounts {
+            specs: vec![],
+            explicit_default: None,
+            env_token: None,
+            cdp: CDP.to_string(),
+            ttl: Duration::from_secs(30),
+        };
+        let mut ra = Args::defaults();
+        ra.token = Some("argv-smuggled-secret".into());
+
+        // envelope token wins outright
+        let mut st = test_state();
+        accounts::ensure_token(&mut st, &ra, &accts, accounts::DEFAULT_ACCOUNT, Some("envelope-secret")).unwrap();
+        assert_eq!(st.ctx.tok, "envelope-secret");
+
+        // no envelope token: ra.token must NOT be consulted — the env path resolves
+        let mut st = test_state();
+        accounts::ensure_token(&mut st, &ra, &accts, accounts::DEFAULT_ACCOUNT, None).unwrap();
+        assert_eq!(st.ctx.tok, "env-resolved-secret", "ra.token leaked into the daemon token path");
+
+        match saved {
+            Some(v) => std::env::set_var("DISCORD_TOKEN", v),
+            None => std::env::remove_var("DISCORD_TOKEN"),
+        }
+    }
+
+    // --- fix: del dry-run + check_mid ---
+
+    #[test]
+    fn del_dry_run_prints_method_route_message_without_calling() {
+        let mut a = Args::defaults();
+        a.cmd = "del".into();
+        a.rest = vec!["123456789012345678".into(), "123456789012345679".into()];
+        a.dry_run = true;
+        a.dry_run_set = true;
+        let mut st = test_state();
+        let out = execute(&a, &mut st).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["method"], "DELETE");
+        assert_eq!(v["route"], "/channels/123456789012345678/messages/123456789012345679");
+        assert_eq!(v["message"], "123456789012345679");
+    }
+
+    #[test]
+    fn del_rejects_non_snowflake_message_id() {
+        assert!(check_mid("123456789012345679").is_ok());
+        assert!(check_mid("12").is_err());
+        assert!(check_mid("12345678901234567x").is_err());
+        let mut a = Args::defaults();
+        a.cmd = "del".into();
+        a.rest = vec!["123456789012345678".into(), "not-a-mid".into()];
+        let mut st = test_state();
+        let err = execute(&a, &mut st).unwrap_err();
+        assert!(err.contains("not-a-mid"), "unexpected: {err}");
+    }
+
+    // --- fix: typing dry-run ---
+
+    #[test]
+    fn typing_dry_run_prints_route_without_posting() {
+        let mut a = Args::defaults();
+        a.cmd = "typing".into();
+        a.rest = vec!["123456789012345678".into()];
+        a.dry_run = true;
+        a.dry_run_set = true;
+        let mut st = test_state();
+        let out = execute(&a, &mut st).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(v["method"], "POST");
+        assert_eq!(v["route"], "/channels/123456789012345678/typing");
+        assert_eq!(v["channel"], "123456789012345678");
     }
 }

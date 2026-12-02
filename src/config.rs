@@ -184,10 +184,72 @@ fn parse_file(path: &Path) -> Result<Config, String> {
 
 /// Parse TOML text into a Config, running the token-literal security scan first.
 pub fn parse_str(text: &str) -> Result<Config, String> {
-    let val: toml::Value =
-        toml::from_str(text).map_err(|e| format!("dc: config parse error: {e}"))?;
+    let val: toml::Value = toml::from_str(text).map_err(|e| {
+        // The toml error's Display embeds the offending SOURCE LINE, which can
+        // contain a token literal — rebuild the message from message()/span()
+        // only (line/col derived from the span, never the snippet), then run a
+        // redaction pass over the final string as a second layer
+        let mut msg = match e.span() {
+            Some(span) => {
+                let (line, col) = line_col_of(text, span.start);
+                format!(
+                    "dc: config parse error at line {line}, column {col}: {}",
+                    e.message()
+                )
+            }
+            None => format!("dc: config parse error: {}", e.message()),
+        };
+        msg = redact_token_shapes(&msg);
+        msg
+    })?;
     scan_token_literals(&val, "")?;
     Config::from_value(&val)
+}
+
+/// 1-based (line, column) of a byte offset in `text` — counts chars only and
+/// never includes the line itself in any output.
+fn line_col_of(text: &str, byte: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (i, ch) in text.char_indices() {
+        if i >= byte {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Append `run` to `out`, replacing it with `<redacted>` when it is token-shaped.
+fn push_run(out: &mut String, run: &mut String) {
+    if looks_like_token(run) {
+        out.push_str("<redacted>");
+    } else {
+        out.push_str(run);
+    }
+    run.clear();
+}
+
+/// Replace every token-shaped run in `s` with `<redacted>`: split on any char
+/// outside the token alphabet so literals embedded in a longer string are caught.
+fn redact_token_shapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut run = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            run.push(ch);
+        } else {
+            push_run(&mut out, &mut run);
+            out.push(ch);
+        }
+    }
+    push_run(&mut out, &mut run);
+    out
 }
 
 // ------------------------------------------------------- token-literal scan
@@ -208,11 +270,18 @@ fn looks_like_token(s: &str) -> bool {
 }
 
 /// Walk the whole document: refuse a `token = "..."` key outright, and refuse any
-/// string value that matches the Discord token shape, wherever it appears (including
-/// inside reserved sections). The offending value is never included in any message.
+/// string value that matches the Discord token shape — exactly, or as a run inside
+/// a longer string — wherever it appears (including inside reserved sections).
+/// The offending value is never included in any message.
 fn scan_token_literals(v: &toml::Value, path: &str) -> Result<(), String> {
     if let Some(s) = v.as_str() {
-        if looks_like_token(s) {
+        // exact match, plus any RUN inside a longer string: split on every char
+        // outside the token alphabet and refuse if any run is token-shaped
+        // (catches `token_cmd = "echo <lit>"` and `note = "backup: <lit> ok"`)
+        let embedded = s
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+            .any(looks_like_token);
+        if looks_like_token(s) || embedded {
             return Err(refuse_token_literal(path));
         }
     }
@@ -988,5 +1057,59 @@ mod tests {
         assert!(parse_str("[mcp]\nanything = [1, 2, {x = \"y\"}]\n").is_ok());
         assert!(parse_str("[accounts]\nnotatable = 5\n").is_ok()); // table of anything goes
         assert!(parse_str("accounts = 5\n").is_err()); // [accounts] itself must be a table
+    }
+
+    // --- parse errors never echo the source line (token redaction) ---
+
+    #[test]
+    fn parse_error_does_not_echo_a_source_line_containing_a_token_literal() {
+        let lit = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAx.GhyeTg.aBcDeFgHiJkLmNoPqRsTuVwXyZ1234567890ab";
+        assert!(looks_like_token(lit));
+        // unterminated string -> parse error whose Display would embed the line
+        let text = format!("note = \"{lit}");
+        let err = parse_str(&text).unwrap_err();
+        assert!(err.contains("parse error"), "unexpected: {err}");
+        assert!(err.contains("line 1"), "still names the position: {err}");
+        assert!(!err.contains(lit), "parse error leaked the literal: {err}");
+    }
+
+    #[test]
+    fn redact_token_shapes_replaces_token_runs_anywhere_in_a_string() {
+        let lit = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAx.GhyeTg.aBcDeFgHiJkLmNoPqRsTuVwXyZ1234567890ab";
+        let s = format!("boom at {lit} near end");
+        let r = redact_token_shapes(&s);
+        assert!(!r.contains(lit), "redaction missed the literal: {r}");
+        assert!(r.contains("<redacted>"));
+        assert!(r.contains("boom at"));
+        // dotted but not token-shaped strings survive untouched
+        assert_eq!(redact_token_shapes("v1.2.3 ok"), "v1.2.3 ok");
+        assert_eq!(redact_token_shapes(""), "");
+    }
+
+    #[test]
+    fn line_col_of_counts_chars_not_bytes() {
+        assert_eq!(line_col_of("abc", 0), (1, 1));
+        assert_eq!(line_col_of("abc", 2), (1, 3));
+        assert_eq!(line_col_of("ab\ncd", 3), (2, 1));
+        assert_eq!(line_col_of("ab\ncd", 4), (2, 2));
+        assert_eq!(line_col_of("aé\nb", 4), (2, 1)); // é is 2 bytes; offset 4 is 'b'
+    }
+
+    // --- token runs embedded inside longer strings are refused ---
+
+    #[test]
+    fn token_runs_embedded_in_longer_strings_are_refused() {
+        let lit = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAx.GhyeTg.aBcDeFgHiJkLmNoPqRsTuVwXyZ1234567890ab";
+        // inside a token_cmd reference value
+        let err = parse_str(&format!("token_cmd = \"echo {lit}\"")).unwrap_err();
+        assert!(err.contains("'token_cmd'"), "names the key path: {err}");
+        assert!(!err.contains(lit), "value leaked: {err}");
+        // inside a free-form note, surrounded by other text
+        let err = parse_str(&format!("[defaults]\nnote = \"backup: {lit} ok\"\n")).unwrap_err();
+        assert!(err.contains("defaults.note"), "names the key path: {err}");
+        assert!(!err.contains(lit), "value leaked: {err}");
+        // near-misses that are dotted but not token-shaped stay accepted
+        assert!(parse_str("note = \"see v1.2.3-4.5 ok\"").is_ok());
+        assert!(parse_str("token_cmd = \"pass show discord\"").is_ok());
     }
 }

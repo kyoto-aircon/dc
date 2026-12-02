@@ -165,7 +165,9 @@ impl Accounts {
 
 /// Make sure a routed account's state holds a token, in memory only.
 ///
-/// The envelope token (already resolved client-side for this account) wins.
+/// The envelope token (already resolved client-side for this account) wins;
+/// `ra.token` is never consulted (a --token smuggled in argv is stripped
+/// daemon-side before parse_args and cleared again below regardless).
 /// Otherwise a NAMED account resolves ONLY its own `[accounts.<id>]` reference —
 /// falling back to the default account's token or the browser would be a silent
 /// wrong-account reply, so it is a clean error instead. The built-in "default"
@@ -204,7 +206,13 @@ pub(crate) fn ensure_token(
         st.ctx.from_cdp = false;
         return Ok(());
     }
-    let (t, from_cdp) = crate::acquire_token(ra, true)?;
+    // never ra.token: the daemon takes a token only from the envelope's "token"
+    // field (handled above) or the account's own reference / env / CDP. argv is
+    // stripped of --token before parse_args daemon-side; this clears it again so
+    // no argv-smuggled token can ever reach the fallback path
+    let mut ra_safe = ra.clone();
+    ra_safe.token = None;
+    let (t, from_cdp) = crate::acquire_token(&ra_safe, true)?;
     st.ctx.tok = t;
     st.ctx.from_cdp = from_cdp;
     Ok(())
@@ -345,7 +353,9 @@ pub fn route_account(
 
 /// Combined pure routing over a whole envelope: parse + version gate + account
 /// selection (envelope "account" first, then a --account flag inside argv).
-/// This is exactly what `handle_conn` runs before touching any state.
+/// NOTE: `handle_conn` itself routes on the envelope "account" field ONLY — it
+/// strips --account/--token from argv before parse_args — so this helper is the
+/// stricter superset used by tests and any caller that has not sanitized argv.
 pub fn route_envelope(
     req: &Value,
     configured: &[String],
