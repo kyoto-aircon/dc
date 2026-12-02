@@ -23,6 +23,8 @@ pub mod config;
 pub mod parity;
 // phase 3
 pub mod accounts;
+// phase 2
+pub mod mcp;
 
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -2020,6 +2022,11 @@ fn main() {
                 "no daemon"
             }
         );
+        return;
+    }
+    // phase 2
+    if argv[0] == "mcp" {
+        mcp::run(argv);
         return;
     }
     let a = parse_args(argv.clone());
