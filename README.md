@@ -12,13 +12,30 @@ dc send <ch> <text>                    plain message
 dc reply <ch> <msg_id> <text>          message with an exact quote
 dc del <ch> <msg_id>                   delete own message
 dc poll <ch> --since <id>              only messages newer than id
+dc profile show                        display name, pronouns, about, avatar/banner, colours, status
+dc profile set display-name|pronouns|about <text>
+dc profile set avatar|banner <path|url>   decoded, resized, sent as a data URI
+dc profile set colors <#rrggbb> <dark|light>
+dc profile status <text> [--emoji e] [--expire 30m|1h|1d]
+dc profile status clear
 dc stop                                stop the daemon
 dc serve                               run the daemon (auto-spawned)
 ```
 
 `--json` on any command returns one compact JSON line. `--dry-run` on `send`/`reply`
-prints the payload instead of posting. `<ch>` accepts a numeric channel id, `me`, or a
+prints the payload instead of posting; on every `dc profile` write it prints the exact
+request (method, route, redacted auth header, payload with data URIs shrunk to a length)
+and sends nothing. `<ch>` accepts a numeric channel id, `me`, or a
 case-insensitive substring of a DM/group name.
+
+Profile writes map to API v9 like this: display name and avatar are user-object fields
+(`PATCH /users/@me`), pronouns, about, banner and accent colour are profile fields
+(`PATCH /users/@me/profile`), theme and custom status are settings
+(`PATCH /users/@me/settings`). `dc profile show` reads all three GETs. Images are
+decoded with the `image` crate, capped on the longest side (1024 px avatar, 1920 px
+banner), re-encoded as PNG and sent as a base64 data URI. Profile-local flags
+`--emoji`/`--expire` are parsed after `dc profile`; they need the global arg parser to
+forward unknown flags through (see ROADMAP Phase 1).
 
 ## Install
 
@@ -27,8 +44,10 @@ cargo build --release
 # binary at target/release/dc (dc.exe on Windows)
 ```
 
-Two dependencies only: `ureq` (rustls TLS) and `serde_json`. The CDP websocket used for
-the optional browser-token path is hand-rolled on `TcpStream`, so no websocket crate.
+Three dependencies: `ureq` (rustls TLS), `serde_json`, and `image` (decode/resize for
+profile avatar/banner data URIs — the first heavyweight dep, added in Phase 4). The CDP
+websocket used for the optional browser-token path is hand-rolled on `TcpStream`, so
+no websocket crate.
 
 ## Token
 
