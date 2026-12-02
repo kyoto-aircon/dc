@@ -27,6 +27,8 @@ pub mod accounts;
 pub mod mcp;
 // phase 4 — profile customisation (`dc profile ...`) lives in src/profile.rs
 pub mod profile;
+// phase 6 — granular MCP controls: the [mcp] policy matrix
+pub mod mcp_policy;
 
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";

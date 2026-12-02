@@ -21,7 +21,8 @@ use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use serde_json::{json, Map, Value};
 
 use crate::config::Config;
-use crate::{daemon_roundtrip, spawn_daemon, Reach};
+use crate::mcp_policy::McpPolicy;
+use crate::{daemon_roundtrip, profile, spawn_daemon, Reach};
 
 // ---------------------------------------------------------------- registry
 /// Tool groups. Phase 6 maps these onto the `[mcp]` group toggles
@@ -30,12 +31,20 @@ use crate::{daemon_roundtrip, spawn_daemon, Reach};
 pub enum ToolGroup {
     Read,
     Write,
+    /// Phase 4 `discord_profile_*` tools (registered by Phase 6).
+    Customisation,
+    /// Phase 6 admin surface (read-only `discord_accounts`).
+    Admin,
 }
+
+/// A pure tool-argument -> CLI-argv mapping (shared, clonable).
+pub type ArgvMapper = Arc<dyn Fn(&Value) -> Result<Vec<String>, String> + Send + Sync>;
 
 /// One MCP tool definition. `to_argv` is a PURE mapping from the tool's JSON
 /// arguments to the argv the CLI would send the daemon — unit-testable with no
-/// server and no network. Phase 6 filters and re-annotates `tool_registry()`
-/// through the `[mcp]` policy matrix.
+/// server and no network. Phase 6 filters and re-annotates the registry
+/// through the `[mcp]` policy matrix (see `mcp_policy::McpPolicy`).
+#[derive(Clone)]
 pub struct ToolDef {
     /// MCP tool name, e.g. "discord_read".
     pub name: &'static str,
@@ -45,23 +54,54 @@ pub struct ToolDef {
     pub read_only: bool,
     /// destructiveHint — the tool may perform destructive updates.
     pub destructive: bool,
-    /// JSON Schema object for the tool's arguments.
+    /// Phase 6: `Some(default)` on tools with a `dry_run` input — the default
+    /// applied when the caller omits `dry_run` (write-side tools: `true`).
+    /// `None` on tools where dry_run is not meaningful.
+    pub dry_run_default: Option<bool>,
+    /// JSON Schema object for the tool's arguments. Every tool also accepts an
+    /// optional `account` string (injected at registration; stripped before
+    /// `to_argv` runs — see `call_tool`).
     pub input_schema: Value,
-    pub to_argv: fn(&Value) -> Result<Vec<String>, String>,
+    pub to_argv: ArgvMapper,
+}
+
+impl ToolDef {
+    /// Map a tool call to argv, applying this tool's `dry_run` default: the
+    /// effective value (explicit arg, else `dry_run_default`) is injected into
+    /// the args so mappers that consume `dry_run` see it, and for mappers that
+    /// do not (the `ToolSpec`-based customisation tools) `--dry-run` is appended
+    /// to the argv directly when the effective value is true.
+    pub fn argv_for(&self, args: &Value) -> Result<Vec<String>, String> {
+        let Some(default) = self.dry_run_default else {
+            return (self.to_argv)(args);
+        };
+        let eff = args.get("dry_run").and_then(Value::as_bool).unwrap_or(default);
+        let mut patched = args.clone();
+        if let Some(o) = patched.as_object_mut() {
+            o.insert("dry_run".to_string(), json!(eff));
+        }
+        let mut argv = (self.to_argv)(&patched)?;
+        if eff && !argv.iter().any(|a| a == "--dry-run") {
+            argv.push("--dry-run".to_string());
+        }
+        Ok(argv)
+    }
 }
 
 /// The v0 tool surface, built from existing CLI commands. Never add serve, stop,
-/// watch internals, or attach here.
+/// watch internals, or attach here. Phase 6 serves `full_registry()` (this surface plus
+/// the customisation and admin groups) filtered through the `[mcp]` policy matrix.
 pub fn tool_registry() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         ToolDef {
             name: "discord_me",
             group: ToolGroup::Read,
             description: "Who the token belongs to: id, username, global_name. Maps to `dc me`.",
             read_only: true,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(json!({ "json": bool_prop("return one JSON object instead of text (default true)") }), &[]),
-            to_argv: map_me,
+            to_argv: Arc::new(map_me),
         },
         ToolDef {
             name: "discord_dms",
@@ -69,6 +109,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "DM / group channels with ids. Maps to `dc dms`.",
             read_only: true,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(
                 json!({
                     "limit": int_prop(1, 1000, "max channels to list (default 10)"),
@@ -76,7 +117,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &[],
             ),
-            to_argv: map_dms,
+            to_argv: Arc::new(map_dms),
         },
         ToolDef {
             name: "discord_channels",
@@ -84,6 +125,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Channels of one guild (server). Maps to `dc channels <guild> [needle]`.",
             read_only: true,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(
                 json!({
                     "guild": str_prop("guild (server) id, or a name substring `dc guilds` resolves"),
@@ -91,7 +133,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["guild"],
             ),
-            to_argv: map_channels,
+            to_argv: Arc::new(map_channels),
         },
         ToolDef {
             name: "discord_read",
@@ -99,6 +141,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Recent messages of a channel, oldest first: `id author: text`. Maps to `dc read`.",
             read_only: true,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(
                 json!({
                     "channel": channel_prop(),
@@ -109,7 +152,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["channel"],
             ),
-            to_argv: map_read,
+            to_argv: Arc::new(map_read),
         },
         ToolDef {
             name: "discord_find",
@@ -117,6 +160,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Id of the newest message containing a substring, within the last 100. Maps to `dc find`.",
             read_only: true,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(
                 json!({
                     "channel": channel_prop(),
@@ -125,7 +169,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["channel", "needle"],
             ),
-            to_argv: map_find,
+            to_argv: Arc::new(map_find),
         },
         ToolDef {
             name: "discord_poll",
@@ -133,6 +177,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Messages newer than `since`, returned immediately (non-blocking). Maps to `dc poll`.",
             read_only: true,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(
                 json!({
                     "channel": channel_prop(),
@@ -141,7 +186,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["channel", "since"],
             ),
-            to_argv: map_poll,
+            to_argv: Arc::new(map_poll),
         },
         ToolDef {
             name: "discord_send",
@@ -149,6 +194,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Post a plain message. Maps to `dc send`. dry_run defaults to TRUE: the payload is returned, nothing is posted, unless dry_run is explicitly false.",
             read_only: false,
             destructive: false,
+            dry_run_default: Some(true), // phase 6: write tools default to dry_run
             input_schema: obj(
                 json!({
                     "channel": channel_prop(),
@@ -159,7 +205,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["channel", "text"],
             ),
-            to_argv: map_send,
+            to_argv: Arc::new(map_send),
         },
         ToolDef {
             name: "discord_reply",
@@ -167,6 +213,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Post a message quoting an exact message id. Maps to `dc reply`. dry_run defaults to TRUE unless dry_run is explicitly false.",
             read_only: false,
             destructive: false,
+            dry_run_default: Some(true), // phase 6: write tools default to dry_run
             input_schema: obj(
                 json!({
                     "channel": channel_prop(),
@@ -178,7 +225,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["channel", "message_id", "text"],
             ),
-            to_argv: map_reply,
+            to_argv: Arc::new(map_reply),
         },
         ToolDef {
             name: "discord_del",
@@ -186,6 +233,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Delete one of your own messages. Maps to `dc del`. Destructive: hosts should gate this tool.",
             read_only: false,
             destructive: true,
+            dry_run_default: None,
             input_schema: obj(
                 json!({
                     "channel": channel_prop(),
@@ -194,7 +242,7 @@ pub fn tool_registry() -> Vec<ToolDef> {
                 }),
                 &["channel", "message_id"],
             ),
-            to_argv: map_del,
+            to_argv: Arc::new(map_del),
         },
         ToolDef {
             name: "discord_typing",
@@ -202,10 +250,107 @@ pub fn tool_registry() -> Vec<ToolDef> {
             description: "Show a typing indicator in a channel for ~10 s; posts nothing. Maps to `dc typing`.",
             read_only: false,
             destructive: false,
+            dry_run_default: None,
             input_schema: obj(json!({ "channel": channel_prop() }), &["channel"]),
-            to_argv: map_typing,
+            to_argv: Arc::new(map_typing),
         },
-    ]
+    ];
+    // phase 6: every tool takes an optional `account` string (routed via the v2
+    // envelope, gated by [mcp] allowed_accounts). call_tool strips it before
+    // to_argv runs, so mappers never see it.
+    for t in &mut tools {
+        inject_account_prop(&mut t.input_schema);
+    }
+    tools
+}
+
+// ------------------------------------------- phase 6: extended registry
+/// The full served surface: the v0 tools plus the Phase 4 customisation group
+/// (`profile::mcp_tool_defs()` mapped to `ToolGroup::Customisation`) and a
+/// read-only admin tool (`discord_accounts` -> `dc accounts`). `McpServer`
+/// serves this through `McpPolicy::filter_tools`, so a disabled tool is absent
+/// from tools/list and uncallable, not merely discouraged.
+pub fn full_registry() -> Vec<ToolDef> {
+    let mut tools = tool_registry();
+    tools.extend(customisation_tools());
+    tools.push(accounts_tool_def());
+    tools
+}
+
+/// Phase 4's `profile::mcp_tool_defs()` as `ToolDef`s in the customisation
+/// group, keeping their `ToolSpec::to_argv` mapping. Write tools (everything
+/// except `discord_profile_show`) get `dry_run_default: Some(true)` — profile
+/// writes are the most human-visible automation signal, so they dry-run by
+/// default — plus a `dry_run` input property so a host can post explicitly.
+fn customisation_tools() -> Vec<ToolDef> {
+    profile::mcp_tool_defs()
+        .into_iter()
+        .map(|spec| {
+            // 'static so the Arc'd closure can hold it for the process lifetime;
+            // the registry is built once at server start (9 small structs)
+            let spec: &'static profile::ToolSpec = Box::leak(Box::new(spec));
+            let write = spec.name != "discord_profile_show";
+            let mut input_schema = spec.input_schema.clone();
+            if write {
+                if let Some(props) = input_schema.get_mut("properties").and_then(Value::as_object_mut) {
+                    props.insert(
+                        "dry_run".to_string(),
+                        bool_prop("print the exact request instead of sending (default TRUE)"),
+                    );
+                }
+            }
+            inject_account_prop(&mut input_schema);
+            ToolDef {
+                name: spec.name,
+                group: ToolGroup::Customisation,
+                description: spec.description,
+                read_only: !write,
+                destructive: false,
+                dry_run_default: if write { Some(true) } else { None },
+                input_schema,
+                to_argv: Arc::new(move |input| spec.to_argv(input)),
+            }
+        })
+        .collect()
+}
+
+/// The admin group: one read-only tool over the existing `dc accounts` command
+/// (ids, notes, live identity — never tokens).
+fn accounts_tool_def() -> ToolDef {
+    let mut input_schema = obj(
+        json!({ "json": bool_prop("return a JSON array (default true)") }),
+        &[],
+    );
+    inject_account_prop(&mut input_schema);
+    ToolDef {
+        name: "discord_accounts",
+        group: ToolGroup::Admin,
+        description: "Configured accounts with notes and live identity (username, id) — never tokens. Maps to `dc accounts`.",
+        read_only: true,
+        destructive: false,
+        dry_run_default: None,
+        input_schema,
+        to_argv: Arc::new(|args: &Value| {
+            check_keys(args, &["json"])?;
+            let mut argv = vec!["accounts".to_string()];
+            if json_flag(args)? {
+                argv.push("--json".to_string());
+            }
+            Ok(argv)
+        }),
+    }
+}
+
+/// Phase 6: add the optional `account` input property to a tool schema.
+fn inject_account_prop(schema: &mut Value) {
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        props.insert(
+            "account".to_string(),
+            str_prop(
+                "optional account id to route this call to (envelope v2); must be in [mcp] allowed_accounts when that is set — omit for default routing",
+            ),
+        );
+    }
 }
 
 fn to_rmcp_tool(def: &ToolDef) -> RmcpTool {
@@ -457,8 +602,8 @@ fn channel_prop() -> Value {
 }
 
 // ------------------------------------------------------------- config gate
-/// v0 honours only `[mcp] enabled` (default true). The full policy matrix
-/// (group toggles, per-tool overrides, allowed_accounts) is phase 6.
+/// v0 gate: `[mcp] enabled` (default true). The full policy matrix (group
+/// toggles, per-tool overrides, allowed_accounts) lives in `mcp_policy`.
 pub fn mcp_enabled(mcp: &toml::Value) -> Result<bool, String> {
     match mcp.get("enabled") {
         None => Ok(true),
@@ -471,8 +616,15 @@ pub fn mcp_enabled(mcp: &toml::Value) -> Result<bool, String> {
 /// Same dance as main(): try the warm daemon; when nothing listens, spawn one and
 /// retry for 600 ms. The token never crosses this path — daemon_roundtrip is
 /// always called with token=None; the daemon resolves and holds it.
-fn roundtrip_with_spawn(argv: &[String], port: u16, auto_spawn: bool) -> Result<String, String> {
-    match daemon_roundtrip(argv, port, None) {
+/// `account` (phase 6) is the tool call's optional `account` param; it rides in
+/// the v2 envelope via `accounts::build_envelope` inside daemon_roundtrip.
+fn roundtrip_with_spawn(
+    argv: &[String],
+    port: u16,
+    auto_spawn: bool,
+    account: Option<&str>,
+) -> Result<String, String> {
+    match daemon_roundtrip(argv, port, None, account) {
         Ok(out) => Ok(out),
         Err(Reach::Error(e)) => Err(e),
         Err(Reach::Unreachable) => {
@@ -482,7 +634,7 @@ fn roundtrip_with_spawn(argv: &[String], port: u16, auto_spawn: bool) -> Result<
             let deadline = Instant::now() + Duration::from_millis(600);
             loop {
                 std::thread::sleep(Duration::from_millis(25));
-                match daemon_roundtrip(argv, port, None) {
+                match daemon_roundtrip(argv, port, None, account) {
                     Ok(out) => return Ok(out),
                     Err(Reach::Error(e)) => return Err(e),
                     Err(Reach::Unreachable) => {
@@ -502,7 +654,11 @@ fn roundtrip_with_spawn(argv: &[String], port: u16, auto_spawn: bool) -> Result<
 struct McpServer {
     port: u16,
     auto_spawn: bool,
+    /// the FULL registry (all groups); every read of the served list goes
+    /// through `policy.filter_tools`, so policy is enforced server-side
     tools: Vec<ToolDef>,
+    /// phase 6: the `[mcp]` policy matrix
+    policy: McpPolicy,
 }
 
 impl ServerHandler for McpServer {
@@ -525,7 +681,12 @@ impl ServerHandler for McpServer {
         // the [mcp] matrix (group toggles read/write/customisation/admin plus
         // [mcp.tools.<name>] enabled / dry_run_default / annotation overrides), so a
         // disabled tool is ABSENT from tools/list, not merely discouraged.
-        let tools = self.tools.iter().map(to_rmcp_tool).collect();
+        let tools = self
+            .policy
+            .filter_tools(self.tools.clone())
+            .iter()
+            .map(to_rmcp_tool)
+            .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -535,14 +696,37 @@ impl ServerHandler for McpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.as_ref();
-        let Some(def) = self.tools.iter().find(|t| t.name == name) else {
-            return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
-        };
         let args = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| Value::Object(Map::new()));
-        let argv = match (def.to_argv)(&args) {
+        // phase 6: optional `account` on every tool — gated by [mcp] allowed_accounts
+        let account = match args.get("account") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::String(_)) => None,
+            Some(_) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "invalid arguments: field 'account' must be a string".to_string(),
+                )])
+                .into());
+            }
+        };
+        if let Err(e) = self.policy.check_account(account.as_deref()) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
+        }
+        // `account` is routing metadata, not a tool input: strip it before mapping
+        let mut call_args = args.clone();
+        if let Some(o) = call_args.as_object_mut() {
+            o.remove("account");
+        }
+        // phase 6: the served list is the policy-filtered one — a disabled tool
+        // is not callable either, enforcement is server-side
+        let tools = self.policy.filter_tools(self.tools.clone());
+        let Some(def) = tools.iter().find(|t| t.name == name) else {
+            return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
+        };
+        let argv = match def.argv_for(&call_args) {
             Ok(argv) => argv,
             Err(e) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
@@ -554,9 +738,10 @@ impl ServerHandler for McpServer {
         // the loopback round trip is blocking; keep it off the async executor
         let port = self.port;
         let auto_spawn = self.auto_spawn;
-        let joined =
-            tokio::task::spawn_blocking(move || roundtrip_with_spawn(&argv, port, auto_spawn))
-                .await;
+        let joined = tokio::task::spawn_blocking(move || {
+            roundtrip_with_spawn(&argv, port, auto_spawn, account.as_deref())
+        })
+        .await;
         let result = match joined {
             Ok(r) => r,
             Err(e) => Err(format!("tool dispatch failed: {e}")),
@@ -591,15 +776,25 @@ pub fn run(argv: Vec<String>) {
             std::process::exit(2);
         }
     }
-    serve_stdio(a.listen, a.auto_spawn);
+    // phase 6: the full [mcp] policy matrix (group toggles, per-tool overrides,
+    // allowed_accounts), parsed from the same Config passthrough
+    let policy = match McpPolicy::from_config(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    serve_stdio(a.listen, a.auto_spawn, policy);
 }
 
 #[tokio::main]
-async fn serve_stdio(port: u16, auto_spawn: bool) {
+async fn serve_stdio(port: u16, auto_spawn: bool, policy: McpPolicy) {
     let server = McpServer {
         port,
         auto_spawn,
-        tools: tool_registry(),
+        tools: full_registry(),
+        policy,
     };
     match server.serve(rmcp::transport::stdio()).await {
         Ok(running) => {
@@ -825,6 +1020,31 @@ mod tests {
         assert!(mcp_enabled(&mcp_table("[mcp]\nenabled = \"no\"")).is_err());
         // non-table [mcp] falls back to the default rather than crashing
         assert_eq!(mcp_enabled(&toml::Value::String("x".into())), Ok(true));
+    }
+
+    // phase 6: the list_tools integration point — policy filter removes tools
+    // and re-annotates survivors before they become rmcp Tool objects
+    #[test]
+    fn phase6_policy_filters_and_reannotates_the_served_list() {
+        let cfg = crate::config::parse_str(
+            "[mcp]\ncustomisation = false\n\
+             [mcp.tools.discord_del]\nenabled = false\n\
+             [mcp.tools.discord_read]\nread_only = false\n",
+        )
+        .unwrap();
+        let policy = crate::mcp_policy::McpPolicy::from_config(&cfg).unwrap();
+        // exactly what list_tools serves: filter, then to_rmcp_tool
+        let served: Vec<RmcpTool> = policy
+            .filter_tools(full_registry())
+            .iter()
+            .map(to_rmcp_tool)
+            .collect();
+        let served_names: Vec<&str> = served.iter().map(|t| t.name.as_ref()).collect();
+        assert!(served_names.iter().all(|n| !n.starts_with("discord_profile_")));
+        assert!(!served_names.contains(&"discord_del"));
+        assert!(served_names.contains(&"discord_read"));
+        let read = served.iter().find(|t| t.name == "discord_read").unwrap();
+        assert_eq!(read.annotations.as_ref().unwrap().read_only_hint, Some(false));
     }
 
     #[test]

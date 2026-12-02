@@ -301,13 +301,19 @@ exactly like the CLI. The token never crosses the MCP surface — tools never ta
 return it, and the daemon holds it.
 
 ```toml
-# dc.toml — v0 honours only this switch (the full policy matrix is Phase 6)
+# dc.toml — [mcp] enabled is the v0 kill switch; the full policy matrix is below
 [mcp]
 enabled = true   # default; false makes `dc mcp` exit non-zero
 ```
 
-Tool surface v0 (`serve`, `stop`, `watch` internals and `attach` are never exposed —
-local file paths stay off the MCP surface):
+Tool surface v0, plus the Phase 4 customisation group (`discord_profile_show`,
+`discord_profile_set_display_name` / `_pronouns` / `_about` / `_avatar` / `_banner` /
+`_colors`, `discord_profile_status`, `discord_profile_status_clear` — all writes
+**dry_run default true**) and one admin tool (`discord_accounts` -> `dc accounts`,
+read-only; lists ids/notes/live identity, never tokens). Every tool takes an optional
+`"account": "<id>"` input routed via the v2 envelope (see `allowed_accounts` below).
+(`serve`, `stop`, `watch` internals and `attach` are never exposed — local file paths
+stay off the MCP surface):
 
 | tool | maps to | hints |
 |---|---|---|
@@ -327,6 +333,50 @@ payload and posts nothing unless the caller explicitly passes `"dry_run": false`
 Read-only tools carry `readOnlyHint: true`; `discord_del` carries `destructiveHint:
 true`, so hosts can pre-authorize reads and gate writes. Read tools default to
 `"json": true` output.
+
+### The `[mcp]` policy matrix (Phase 6)
+
+Enforcement is server-side: a disabled tool is **absent from `tools/list` and
+uncallable**, not merely discouraged. Zero-config (no `[mcp]` at all) enables
+everything, identical to v0.
+
+```toml
+[mcp]
+enabled = true                 # v0 kill switch (default true)
+read = true                    # group toggles, all default true:
+write = true                   #   read / write / customisation / admin
+customisation = true
+admin = true
+allowed_accounts = ["work"]    # optional; absent = all accounts allowed.
+                               # A tool call naming an account outside this list
+                               # fails with a tool error.
+
+# per-tool overrides; a per-tool `enabled` beats its group toggle (both ways)
+[mcp.tools.discord_send]
+dry_run_default = true         # default for the tool's dry_run input
+read_only = false              # annotation overrides:
+destructive = false            #   read_only / destructive (hints)
+enabled = true                 # remove exactly this tool with enabled = false
+```
+
+Examples:
+
+```toml
+# customisation off entirely
+[mcp]
+customisation = false
+
+# profile.status on while profile.avatar stays off
+[mcp]
+customisation = false
+[mcp.tools.discord_profile_status]
+enabled = true
+```
+
+With `customisation = false`, `tools/list` contains no `discord_profile_*` tool; with
+the second example it contains exactly `discord_profile_status`. `dry_run_default`
+applies only to the named tool — e.g. `[mcp.tools.discord_send] dry_run_default =
+false` makes `discord_send` post by default while `discord_reply` still dry-runs.
 
 Consumers: rig-side agent profiles connect over stdio (`dc mcp` as the server command
 in the host's MCP config). Cloud agents cannot reach a loopback daemon — that is
