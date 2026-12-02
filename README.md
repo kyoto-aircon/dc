@@ -20,6 +20,36 @@ dc serve                               run the daemon (auto-spawned)
 prints the payload instead of posting. `<ch>` accepts a numeric channel id, `me`, or a
 case-insensitive substring of a DM/group name.
 
+## Parity commands (Phase 5)
+
+```
+dc edit <ch> <msg-id> <text...>                 edit your message (PATCH)
+dc react <ch> <msg-id> add <emoji>              add a reaction
+dc react <ch> <msg-id> remove <emoji>           remove your reaction
+dc react <ch> <msg-id> list                     reactions on a message
+dc pin <ch> add <msg-id> | remove <msg-id>      pin / unpin
+dc pin <ch> list                                pinned messages
+dc thread <ch> <msg-id|new> <name> [text...]    start a thread (optionally post in it)
+dc treply <ch> <msg-id> <text...>               reply in a thread
+dc esend <ch> [text...] [embed opts...]          send with a structured embed
+dc ereply <ch> <msg-id> [text...] [embed opts]  reply with a structured embed
+dc after <ch> <after-id> [-n N]                 page forward through history
+dc ack <ch> [msg-id]                            mark channel (up to msg) read
+dc unread [guild]                               last_message_id per channel
+dc user <id|name>                               user profile lookup
+dc requests [in|out|all]                        pending friend requests
+dc blocks                                       blocked users
+dc friend-add|friend-accept <id|name>           send / accept friend request
+dc friend-deny <id|name>                        deny / remove relationship
+dc block|unblock <id|name>                      block / unblock
+```
+
+Embed options on `esend`/`ereply` are positional `key=value` tokens: `title=`,
+`desc=`, `color=#rrggbb`, `url=`, `footer=`, `image=`, `thumb=`, `field=Name:Value`,
+`fieldi=Name:Value` (inline); remaining tokens are the message content.
+All write-side commands honor `--dry-run`. See PARITY.md for the full
+feature → command → endpoint table and non-goals.
+
 ## Install
 
 ```bash
