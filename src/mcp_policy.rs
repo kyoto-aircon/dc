@@ -75,14 +75,41 @@ impl McpPolicy {
         Self::from_value(&cfg.mcp)
     }
 
-    /// Parse the `[mcp]` passthrough. A non-table `[mcp]` is tolerated as
-    /// defaults, exactly like v0's `mcp_enabled`. Known keys with wrong types
-    /// are clean errors; unknown keys are ignored (forward compatibility).
+    /// Parse the `[mcp]` passthrough. A non-table `[mcp]` (e.g. `mcp = false`
+    /// or `mcp = "off"`) is a config error — never silently all-enabled.
+    /// Known keys with wrong types are clean errors; unknown keys are a
+    /// strict config error naming them (a typo must not silently no-op).
     pub fn from_value(v: &toml::Value) -> Result<McpPolicy, String> {
+        /// Known `[mcp]` keys (`enabled` is owned by `mcp::mcp_enabled`).
+        const KNOWN: [&str; 7] = [
+            "enabled",
+            "read",
+            "write",
+            "customisation",
+            "admin",
+            "allowed_accounts",
+            "tools",
+        ];
+        /// Known `[mcp.tools.<name>]` keys.
+        const TOOL_KEYS: [&str; 4] = ["enabled", "dry_run_default", "read_only", "destructive"];
         let mut p = McpPolicy::default();
         let Some(t) = v.as_table() else {
-            return Ok(p);
+            return Err(
+                "dc: [mcp] must be a table (e.g. [mcp] enabled = true), not a scalar".to_string(),
+            );
         };
+        let unknown: Vec<&str> = t
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| !KNOWN.contains(k))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "dc: config [mcp] unknown key(s): {} (allowed: {})",
+                unknown.join(", "),
+                KNOWN.join(", ")
+            ));
+        }
         p.read = opt_bool(t.get("read"), "mcp.read")?.unwrap_or(true);
         p.write = opt_bool(t.get("write"), "mcp.write")?.unwrap_or(true);
         p.customisation = opt_bool(t.get("customisation"), "mcp.customisation")?.unwrap_or(true);
@@ -99,6 +126,18 @@ impl McpPolicy {
                 let ot = tv
                     .as_table()
                     .ok_or_else(|| format!("dc: config [{key}] must be a table"))?;
+                let unknown: Vec<&str> = ot
+                    .keys()
+                    .map(|k| k.as_str())
+                    .filter(|k| !TOOL_KEYS.contains(k))
+                    .collect();
+                if !unknown.is_empty() {
+                    return Err(format!(
+                        "dc: config [{key}] unknown key(s): {} (allowed: {})",
+                        unknown.join(", "),
+                        TOOL_KEYS.join(", ")
+                    ));
+                }
                 p.tools.insert(
                     name.clone(),
                     ToolOverride {
@@ -195,12 +234,19 @@ impl McpPolicy {
     }
 
     /// Gate the optional `account` tool param against `[mcp] allowed_accounts`
-    /// (via `accounts::account_allowed`). No account passed -> Ok(None), i.e.
-    /// exactly v0 behavior; a named account outside the list (when the list is
-    /// set) is a tool error.
+    /// (via `accounts::account_allowed`). When the list is set, an account is
+    /// REQUIRED: a call with no `account` is a tool error rather than a
+    /// silent run on the implicit default. A named account outside the list
+    /// is a tool error too. List absent -> Ok(None), exactly v0 behavior.
     pub fn check_account(&self, account: Option<&str>) -> Result<Option<String>, String> {
         match account {
-            None => Ok(None),
+            None => {
+                if self.allowed_accounts.is_some() {
+                    Err("account required when [mcp] allowed_accounts is set".to_string())
+                } else {
+                    Ok(None)
+                }
+            }
             Some(a) => {
                 if accounts::account_allowed(a, self.allowed_accounts.as_deref()) {
                     Ok(Some(a.to_string()))
@@ -308,19 +354,26 @@ mod tests {
         assert_eq!(argv, vec!["profile", "set", "about", "hi", "--dry-run"]);
     }
 
-    // (d) allowed_accounts permits listed and rejects unlisted accounts
+    // (d) allowed_accounts permits listed and rejects unlisted accounts; when
+    // the list is set, a call with NO account is an error too (no silent
+    // implicit default)
     #[test]
     fn allowed_accounts_gate() {
         let p = policy_from_toml("[mcp]\nallowed_accounts = [\"work\", \"home\"]\n");
-        assert_eq!(p.check_account(None).unwrap(), None); // v0: no account passed
+        let err = p.check_account(None).unwrap_err();
+        assert_eq!(
+            err,
+            "account required when [mcp] allowed_accounts is set"
+        );
         assert_eq!(p.check_account(Some("work")).unwrap().as_deref(), Some("work"));
         assert_eq!(p.check_account(Some("home")).unwrap().as_deref(), Some("home"));
         let err = p.check_account(Some("default")).unwrap_err();
         assert!(err.contains("default") && err.contains("allowed_accounts"));
         assert!(p.check_account(Some("ghost")).is_err());
-        // absent list = all accounts allowed
+        // absent list = all accounts allowed, no account required (v0)
         let p0 = McpPolicy::default();
         assert!(p0.allowed_accounts.is_none());
+        assert_eq!(p0.check_account(None).unwrap(), None);
         assert!(p0.check_account(Some("anything")).is_ok());
     }
 
@@ -342,27 +395,74 @@ mod tests {
     // (e) zero-config policy = all tools enabled, identical to v0
     #[test]
     fn zero_config_policy_enables_everything_like_v0() {
-        for v in [
-            toml::Value::Table(toml::value::Table::new()),
-            toml::Value::String("not-a-table".into()), // v0 tolerance
-        ] {
-            let p = McpPolicy::from_value(&v).unwrap();
-            assert!(p.read && p.write && p.customisation && p.admin);
-            assert!(p.tools.is_empty() && p.allowed_accounts.is_none());
-            let all = mcp::full_registry();
-            let filtered = p.filter_tools(all.clone());
-            assert_eq!(filtered.len(), all.len(), "zero-config removes nothing");
-            // v0 surface intact with v0 hints/defaults
-            let send = filtered.iter().find(|t| t.name == "discord_send").unwrap();
-            let argv = send.argv_for(&json!({"channel": "c", "text": "x"})).unwrap();
-            assert!(argv.iter().any(|a| a == "--dry-run"), "v0 dry_run default");
-            let del = filtered.iter().find(|t| t.name == "discord_del").unwrap();
-            assert!(del.destructive && !del.read_only);
-        }
+        let p = McpPolicy::from_value(&toml::Value::Table(toml::value::Table::new())).unwrap();
+        assert!(p.read && p.write && p.customisation && p.admin);
+        assert!(p.tools.is_empty() && p.allowed_accounts.is_none());
+        let all = mcp::full_registry();
+        let filtered = p.filter_tools(all.clone());
+        assert_eq!(filtered.len(), all.len(), "zero-config removes nothing");
+        // v0 surface intact with v0 hints/defaults
+        let send = filtered.iter().find(|t| t.name == "discord_send").unwrap();
+        let argv = send.argv_for(&json!({"channel": "c", "text": "x"})).unwrap();
+        assert!(argv.iter().any(|a| a == "--dry-run"), "v0 dry_run default");
+        let del = filtered.iter().find(|t| t.name == "discord_del").unwrap();
+        assert!(del.destructive && !del.read_only);
         // empty config document parses to the same zero-config policy
         let p = policy_from_toml("");
         let all = mcp::full_registry();
         assert_eq!(p.filter_tools(all.clone()).len(), all.len());
+    }
+
+    // fix: a non-table [mcp] is a config error, never silently all-enabled
+    #[test]
+    fn non_table_mcp_is_a_config_error() {
+        for v in [
+            toml::Value::Boolean(false),
+            toml::Value::String("off".into()),
+            toml::Value::Integer(0),
+        ] {
+            let err = McpPolicy::from_value(&v).unwrap_err();
+            assert!(err.contains("[mcp] must be a table"), "{err}");
+        }
+        // and the same through a parsed config document: mcp = false
+        let cfg = crate::config::parse_str("mcp = false\n").unwrap();
+        assert!(McpPolicy::from_config(&cfg).is_err());
+        let cfg = crate::config::parse_str("mcp = \"off\"\n").unwrap();
+        assert!(McpPolicy::from_config(&cfg).is_err());
+    }
+
+    // fix: unknown keys in [mcp] / [mcp.tools.<name>] are strict config errors
+    #[test]
+    fn unknown_keys_are_strict_errors() {
+        // typo at the top level
+        let cfg = crate::config::parse_str("[mcp]\nenabeld = true\n").unwrap();
+        let err = McpPolicy::from_config(&cfg).unwrap_err();
+        assert!(err.contains("enabeld"), "{err}");
+        assert!(err.contains("unknown key"), "{err}");
+        // typo inside a per-tool table
+        let cfg = crate::config::parse_str("[mcp.tools.discord_send]\nenabeld = true\n").unwrap();
+        let err = McpPolicy::from_config(&cfg).unwrap_err();
+        assert!(err.contains("mcp.tools.discord_send") && err.contains("enabeld"), "{err}");
+        // the full valid matrix still parses
+        let p = policy_from_toml(
+            "[mcp]\n\
+             enabled = true\nread = true\nwrite = false\ncustomisation = true\nadmin = true\n\
+             allowed_accounts = [\"work\"]\n\
+             [mcp.tools.discord_send]\n\
+             enabled = true\ndry_run_default = false\nread_only = false\ndestructive = true\n",
+        );
+        assert!(!p.write && p.read && p.customisation && p.admin);
+        assert_eq!(p.allowed_accounts.as_deref(), Some(&["work".to_string()][..]));
+        let ov = p.tools.get("discord_send").unwrap();
+        assert_eq!(
+            *ov,
+            ToolOverride {
+                enabled: Some(true),
+                dry_run_default: Some(false),
+                read_only: Some(false),
+                destructive: Some(true),
+            }
+        );
     }
 
     // (f) per-tool enabled=false beats group on; enabled=true beats group off

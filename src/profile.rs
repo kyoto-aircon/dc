@@ -38,8 +38,17 @@ const AVATAR_MAX_SIDE: u32 = 1024;
 const BANNER_MAX_SIDE: u32 = 1920;
 /// Gap between two live write requests (rate discipline; at most 2 per command).
 const WRITE_GAP: Duration = Duration::from_millis(1200);
-/// Cap on a fetched remote image, so a hostile URL cannot OOM the daemon.
+/// Cap on a fetched remote image (and on a local file), so a hostile URL or
+/// an oversize local file cannot OOM the daemon. Excess is a clean error,
+/// never a silent truncation.
 const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+/// Decode-time dimension cap: an image wider or taller than this is rejected
+/// while decoding, before its pixel buffer is allocated (decompression bomb).
+const MAX_IMAGE_DIM: u32 = 8192;
+/// Decode-time allocation cap for the decoder (64 MiB).
+const MAX_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+/// Longest accepted custom-status expiry (`--expire`): one year.
+const MAX_EXPIRE_SECS: u64 = 365 * 24 * 3600;
 
 // ------------------------------------------------------------------ parsing
 
@@ -81,9 +90,9 @@ fn usage() -> String {
 /// flags --emoji/--expire are pulled out of the token stream here, anywhere in
 /// the list, so positional text may contain spaces.
 ///
-/// NOTE (integration): parse_args() in main.rs currently exits on unknown
-/// dash-flags, so --emoji/--expire only reach this function once parse_args
-/// forwards unrecognized flags into rest (Phase 1 owns parse_args).
+/// NOTE (integration): parse_args() in main.rs forwards unknown dash-flags
+/// into `rest` (order preserved, since Phase 3), so --emoji/--expire reach
+/// this function anywhere in the token stream.
 fn parse_profile_args(rest: &[String]) -> Result<ProfileCmd, String> {
     let mut pos: Vec<String> = Vec::new();
     let mut emoji: Option<String> = None;
@@ -169,6 +178,19 @@ fn src_arg(pos: &[String], i: usize, what: &str) -> Result<String, String> {
 
 // ------------------------------------------------------------- pure helpers
 
+/// Guard for argv mapping (MCP surface): a caller-provided string that lands
+/// in argv must not start with `--` — that would inject a flag into the CLI
+/// argv the daemon executes. A single leading `-` is fine. Every mapper that
+/// copies a caller string into argv runs it through here.
+pub(crate) fn safe_argv_value(field: &str, v: &str) -> Result<String, String> {
+    if v.starts_with("--") {
+        return Err(format!(
+            "field '{field}' must not start with '--' (refusing to inject a flag)"
+        ));
+    }
+    Ok(v.to_string())
+}
+
 /// Standard base64 (RFC 4648, with padding). Hand-rolled so no extra dep.
 fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -208,6 +230,17 @@ fn sanitize_payload(v: &Value) -> Value {
     }
 }
 
+/// Placeholder payload for an image write under --dry-run: the source is NOT
+/// fetched or decoded, so the payload only names it.
+fn image_dry_run_payload(key: &str, src: &str) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert(
+        key.to_string(),
+        json!(format!("<image from {src}: not fetched under --dry-run>")),
+    );
+    Value::Object(m)
+}
+
 /// The exact line a dry run prints for one would-be request.
 fn dry_run_line(method: &str, route: &str, payload: &Value) -> String {
     json!({
@@ -220,11 +253,29 @@ fn dry_run_line(method: &str, route: &str, payload: &Value) -> String {
     .to_string()
 }
 
-/// Decode any supported image, shrink it to fit `max_side` on the longest side
-/// (aspect preserved), re-encode as PNG. Returns (width, height, png bytes).
+/// Decode limits applied to every image: 8192 px per side (strict) and 64 MiB
+/// of decoder allocations. `image::Limits` is `#[non_exhaustive]`, so start
+/// from `Default` and set the fields.
+fn decode_limits() -> image::Limits {
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(MAX_IMAGE_DIM);
+    l.max_image_height = Some(MAX_IMAGE_DIM);
+    l.max_alloc = Some(MAX_IMAGE_ALLOC);
+    l
+}
+
+/// Decode any supported image within the decode limits, shrink it to fit
+/// `max_side` on the longest side (aspect preserved), re-encode as PNG.
+/// Returns (width, height, png bytes).
 fn process_image(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
     use image::GenericImageView;
-    let img = image::load_from_memory(bytes).map_err(|e| format!("decode image: {e}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    reader.limits(decode_limits());
+    let img = reader
+        .with_guessed_format()
+        .map_err(|e| format!("sniff image format: {e}"))?
+        .decode()
+        .map_err(|e| format!("decode image: {e}"))?;
     let (w, h) = img.dimensions();
     let img = if w.max(h) > max_side {
         img.resize(max_side, max_side, image::imageops::FilterType::Lanczos3)
@@ -238,21 +289,43 @@ fn process_image(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), Str
     Ok((w, h, png.into_inner()))
 }
 
-/// Local path, or http(s) URL fetched with a size cap.
+/// Read at most `max` bytes from `r`; more than `max` is a clean error, never
+/// a silent `.take()` truncation.
+fn read_capped<R: std::io::Read>(r: R, max: u64, what: &str) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    r.take(max.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {what}: {e}"))?;
+    if buf.len() as u64 > max {
+        return Err(format!("{what} exceeds the {max}-byte cap"));
+    }
+    Ok(buf)
+}
+
+/// Local path, or an https:// URL fetched with a size cap. Plain http:// is
+/// refused outright (no downgrade); the 25 MB cap errors on excess.
 fn read_source(src: &str) -> Result<Vec<u8>, String> {
-    if src.starts_with("http://") || src.starts_with("https://") {
+    if src.starts_with("https://") {
         let resp = ureq::get(src)
             .set("User-Agent", crate::UA)
             .timeout(Duration::from_secs(20))
             .call()
             .map_err(|e| format!("fetch {src}: {e}"))?;
-        let mut bytes = Vec::new();
-        resp.into_reader()
-            .take(MAX_IMAGE_BYTES)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("read {src}: {e}"))?;
-        Ok(bytes)
+        read_capped(resp.into_reader(), MAX_IMAGE_BYTES, src)
+    } else if src.starts_with("http://") {
+        Err(format!(
+            "refusing plain-http URL {src:?} (https only)"
+        ))
     } else {
+        // local file: check the size up front, so an oversize file errors
+        // cleanly instead of being read into memory
+        let meta = std::fs::metadata(src).map_err(|e| format!("read {src}: {e}"))?;
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "local image {src} is {} bytes, over the {MAX_IMAGE_BYTES}-byte cap",
+                meta.len()
+            ));
+        }
         std::fs::read(src).map_err(|e| format!("read {src}: {e}"))
     }
 }
@@ -287,7 +360,24 @@ fn parse_duration(s: &str) -> Result<u64, String> {
         "d" => 86400,
         _ => return Err(format!("bad duration {s:?} (use e.g. 30m, 1h, 1d)")),
     };
-    Ok(n * mult)
+    let secs = n
+        .checked_mul(mult)
+        .ok_or_else(|| format!("bad duration {s:?} (overflow)"))?;
+    if secs > MAX_EXPIRE_SECS {
+        return Err(format!(
+            "bad duration {s:?} (over the 1-year cap of {MAX_EXPIRE_SECS}s)"
+        ));
+    }
+    Ok(secs)
+}
+
+/// `expires_at` for a custom status: `now_secs + secs` with checked math,
+/// rendered ISO 8601 UTC.
+fn expires_at(now_secs: u64, secs: u64) -> Result<String, String> {
+    let at = now_secs
+        .checked_add(secs)
+        .ok_or_else(|| "expires_at overflows unix time".to_string())?;
+    Ok(iso8601_utc(at))
 }
 
 /// Unix seconds -> `YYYY-MM-DDTHH:MM:SSZ` (ISO 8601 UTC, what expires_at wants).
@@ -497,6 +587,16 @@ pub(crate) fn run(a: &Args, ctx: &mut Ctx) -> Result<String, String> {
                 ImageField::Avatar => (AVATAR_MAX_SIDE, "/users/@me", "avatar"),
                 ImageField::Banner => (BANNER_MAX_SIDE, "/users/@me/profile", "banner"),
             };
+            if a.dry_run {
+                // dry-run never fetches or decodes: print the request with a
+                // placeholder payload instead of reading the source
+                return write(
+                    ctx,
+                    a,
+                    &[("PATCH", route, image_dry_run_payload(key, &src))],
+                    None,
+                );
+            }
             let bytes = read_source(&src)?;
             let (w, h, png) = process_image(&bytes, max_side)?;
             let uri = data_uri("image/png", &png);
@@ -538,7 +638,7 @@ pub(crate) fn run(a: &Args, ctx: &mut Ctx) -> Result<String, String> {
                     .duration_since(UNIX_EPOCH)
                     .map(|x| x.as_secs())
                     .unwrap_or(0);
-                cs["expires_at"] = json!(iso8601_utc(now + secs));
+                cs["expires_at"] = json!(expires_at(now, secs)?);
             }
             write(ctx, a, &[("PATCH", "/users/@me/settings", json!({"custom_status": cs}))], None)
         }
@@ -574,7 +674,30 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// Map a tool-call JSON input to the argv that implements it. Pure.
+    /// Strict like the v0 mappers: unknown keys are an error, and every copied
+    /// value goes through `safe_argv_value` (no `--` flag injection).
     pub fn to_argv(&self, input: &Value) -> Result<Vec<String>, String> {
+        let obj = input
+            .as_object()
+            .ok_or_else(|| format!("{}: arguments must be a JSON object", self.name))?;
+        // allowed keys: the schema's properties plus `dry_run`, which
+        // ToolDef::argv_for injects with the effective value before calling us
+        let mut allowed: Vec<&str> = self
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|p| p.keys().map(|k| k.as_str()).collect())
+            .unwrap_or_default();
+        allowed.push("dry_run");
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(format!(
+                    "{}: unknown field '{k}' (allowed: {})",
+                    self.name,
+                    allowed.join(", ")
+                ));
+            }
+        }
         let mut argv: Vec<String> = self.base_argv.iter().map(|s| s.to_string()).collect();
         let required: Vec<&str> = self
             .input_schema
@@ -594,12 +717,12 @@ impl ToolSpec {
                         .get(*field)
                         .and_then(Value::as_str)
                         .ok_or_else(|| format!("{}: input '{field}' must be a string", self.name))?;
-                    argv.push(v.to_string());
+                    argv.push(safe_argv_value(field, v)?);
                 }
                 ArgSpec::Flag(field, flag) => {
                     if let Some(v) = input.get(*field).and_then(Value::as_str) {
                         argv.push(flag.to_string());
-                        argv.push(v.to_string());
+                        argv.push(safe_argv_value(field, v)?);
                     }
                 }
             }
@@ -995,5 +1118,144 @@ mod tests {
         let (m, r, p) = text_request(&TextField::About, "hi");
         assert_eq!((m, r), ("PATCH", "/users/@me/profile"));
         assert_eq!(p, json!({"bio": "hi"}));
+    }
+
+    // ---- fix: argv flag injection guard
+
+    #[test]
+    fn safe_argv_value_rejects_double_dash_only() {
+        assert!(safe_argv_value("text", "--account=work").is_err());
+        assert!(safe_argv_value("text", "--dry-run").is_err());
+        assert_eq!(safe_argv_value("text", "- item").unwrap(), "- item");
+        assert_eq!(safe_argv_value("text", "-").unwrap(), "-");
+        assert_eq!(safe_argv_value("text", "plain").unwrap(), "plain");
+    }
+
+    #[test]
+    fn toolspec_to_argv_rejects_flag_injection_and_unknown_keys() {
+        let defs = mcp_tool_defs();
+        let about = defs
+            .iter()
+            .find(|d| d.name == "discord_profile_set_about")
+            .unwrap();
+        // a `--`-prefixed value must not land in argv as a flag
+        let err = about.to_argv(&json!({"text": "--dry-run"})).unwrap_err();
+        assert!(err.contains("--"), "{err}");
+        // single leading dash is fine
+        let argv = about.to_argv(&json!({"text": "- item"})).unwrap();
+        assert_eq!(argv, vec!["profile", "set", "about", "- item"]);
+        // unknown keys are rejected (strict, like the v0 check_keys)
+        assert!(about.to_argv(&json!({"text": "hi", "bogus": 1})).is_err());
+        // `dry_run` is allowed (ToolDef::argv_for injects the effective value)
+        let argv = about.to_argv(&json!({"text": "hi", "dry_run": true})).unwrap();
+        assert_eq!(argv, vec!["profile", "set", "about", "hi"]);
+        // flag values are guarded too
+        let status = defs
+            .iter()
+            .find(|d| d.name == "discord_profile_status")
+            .unwrap();
+        assert!(status.to_argv(&json!({"text": "hi", "expire": "--x"})).is_err());
+        let argv = status
+            .to_argv(&json!({"text": "hi", "emoji": "-x"}))
+            .unwrap();
+        assert_eq!(argv, vec!["profile", "status", "hi", "--emoji", "-x"]);
+    }
+
+    // ---- fix: read_source is https-only and capped without truncation
+
+    #[test]
+    fn read_source_refuses_plain_http() {
+        let err = read_source("http://example.com/a.png").unwrap_err();
+        assert!(err.contains("https"), "{err}");
+    }
+
+    #[test]
+    fn read_capped_errors_on_excess_instead_of_truncating() {
+        let data = vec![0u8; 11];
+        // exactly at the cap is fine
+        let out = read_capped(std::io::Cursor::new(&data), 11, "test").unwrap();
+        assert_eq!(out.len(), 11);
+        // one byte over is a clean error, not a silent truncation to 10
+        let err = read_capped(std::io::Cursor::new(&data), 10, "test").unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn read_source_local_file_cap_and_roundtrip() {
+        let dir = std::env::temp_dir();
+        // small local png reads fine
+        let small = dir.join(format!("dc-test-small-{}.png", std::process::id()));
+        std::fs::write(&small, png_of(10, 8)).unwrap();
+        let bytes = read_source(small.to_str().unwrap()).unwrap();
+        assert_eq!(bytes, png_of(10, 8));
+        let (w, h, _) = process_image(&bytes, 64).unwrap();
+        assert_eq!((w, h), (10, 8));
+        std::fs::remove_file(&small).ok();
+        // oversize local file (sparse) errors cleanly on the cap
+        let big = dir.join(format!("dc-test-big-{}.bin", std::process::id()));
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        drop(f);
+        let err = read_source(big.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+        std::fs::remove_file(&big).ok();
+    }
+
+    // ---- fix: decode limits
+
+    #[test]
+    fn process_image_rejects_over_dimension_limit() {
+        // 8193 x 1 png: encodes small, but decode must hit the 8192 px cap
+        let img = image::RgbaImage::from_pixel(MAX_IMAGE_DIM + 1, 1, image::Rgba([0u8, 0, 0, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let err = process_image(&buf.into_inner(), 64).unwrap_err();
+        assert!(err.contains("decode image"), "{err}");
+    }
+
+    // ---- fix: --expire overflow / cap
+
+    #[test]
+    fn duration_overflow_and_one_year_cap() {
+        assert!(parse_duration("18446744073709551615m").is_err(), "u64::MAX minutes overflows");
+        assert!(parse_duration("99999999999999999999d").is_err(), "over u64 parse");
+        assert!(parse_duration("366d").is_err(), "over the 1-year cap");
+        assert_eq!(parse_duration("365d").unwrap(), MAX_EXPIRE_SECS);
+        assert_eq!(parse_duration("1h").unwrap(), 3600);
+    }
+
+    #[test]
+    fn expires_at_checked_add() {
+        assert!(expires_at(u64::MAX, 1).is_err());
+        assert_eq!(expires_at(0, 3600).unwrap(), "1970-01-01T01:00:00Z");
+    }
+
+    // ---- fix: dry-run never fetches/decodes an image source
+
+    #[test]
+    fn dry_run_set_image_skips_fetch_and_decode() {
+        let mut a = Args::defaults();
+        // a path that does not exist: any fetch/read would error here
+        a.rest = rest(&["set", "avatar", "/nonexistent-dc-test/nope.png"]);
+        a.dry_run = true;
+        let mut ctx = Ctx::new("not-a-real-token".to_string(), "http://127.0.0.1:9".to_string());
+        let out = run(&a, &mut ctx).unwrap();
+        assert!(out.contains("\"dry_run\":true"), "{out}");
+        assert!(out.contains("not fetched under --dry-run"), "{out}");
+        assert!(out.contains("/nonexistent-dc-test/nope.png"), "{out}");
+        // banner arm too
+        a.rest = rest(&["set", "banner", "http://127.0.0.1:9/x.png"]);
+        let out = run(&a, &mut ctx).unwrap();
+        assert!(out.contains("\"dry_run\":true"), "{out}");
+        assert!(!out.contains("refusing plain-http"), "dry-run must not fetch: {out}");
+    }
+
+    #[test]
+    fn image_dry_run_payload_names_the_source() {
+        let p = image_dry_run_payload("avatar", "https://x/a.png");
+        let s = p["avatar"].as_str().unwrap();
+        assert!(s.contains("https://x/a.png") && s.contains("not fetched"), "{s}");
     }
 }
