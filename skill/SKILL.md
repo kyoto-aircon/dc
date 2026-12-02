@@ -283,3 +283,28 @@ Notes:
   429s park all routes, and same-bucket calls serialize so parallel commands
   cannot stampede. Expect a write to occasionally take the Retry-After wait —
   that is the limiter working, not a hang.
+
+
+## Phase 3 — multi-account
+
+Several Discord accounts can be configured side by side; the daemon keeps one
+session per account (own token, rate buckets, cache), so a command routed to
+account A never touches account B.
+
+```toml
+[defaults]
+account = "work"                 # optional default
+
+[accounts.work]
+token_env = "WORK_DISCORD_TOKEN"
+note = "job"
+
+[accounts.home]
+token_envfile = "/run/home-token"
+```
+
+- Pick an account per call: `dc --account work read <ch> -n 5`, or `DC_ACCOUNT=work dc ...`. Precedence: `--account` > `DC_ACCOUNT` > `[defaults] account` > built-in `"default"` (the classic env/.env/CDP token path).
+- `dc accounts` lists ids, notes, the default marker and each account's live identity (`username (id)` from `GET /users/@me`) — tokens are never shown.
+- Token references per account (`token_env` / `token_envfile` / `token_cmd`) resolve in memory at first use; literals in the file are still refused.
+- Daemon envelope is now v2: `{"argv":[...], "account":"work", "v":2}`. A v1 envelope (no `v`) with multiple accounts and no default gets a clean error, never a silent wrong-account reply; unknown account ids and `v` other than 2 are clean errors too.
+- Unknown dash-flags are no longer fatal: `dc profile status hi --emoji x` forwards `--emoji x` into the subcommand's positional args instead of exiting 2.
