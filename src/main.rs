@@ -1128,6 +1128,19 @@ fn resolve_channel(c: &mut Ctx, arg: &str) -> Result<String, String> {
     Err(format!("no DM matching {arg:?} (try: dc dms)"))
 }
 
+/// History-fetch route; `before` must be a valid snowflake cursor (validated, then
+/// interpolated as a canonical u128 so no query injection is possible).
+fn messages_url(ch: &str, want: usize, before: Option<&str>) -> Result<String, String> {
+    match before {
+        Some(b) => {
+            let cur = parity::parse_cursor(b)
+                .ok_or_else(|| "invalid --before cursor (expected a snowflake id)".to_string())?;
+            Ok(format!("/channels/{ch}/messages?limit={want}&before={cur}"))
+        }
+        None => Ok(format!("/channels/{ch}/messages?limit={want}")),
+    }
+}
+
 /// Minimal percent-encoding for query strings.
 fn urlenc(s: &str) -> String {
     let mut out = String::new();
@@ -1229,14 +1242,9 @@ impl State {
             }
         }
         let want = limit.clamp(20, 100);
-        let msgs = self.ctx.call(
-            "GET",
-            &match before {
-                Some(b) => format!("/channels/{ch}/messages?limit={want}&before={b}"),
-                None => format!("/channels/{ch}/messages?limit={want}"),
-            },
-            None,
-        )?;
+        let msgs = self
+            .ctx
+            .call("GET", &messages_url(ch, want, before)?, None)?;
         let mut list = msgs.as_array().cloned().unwrap_or_default();
         list.reverse();
         if list.len() > 100 {
@@ -2209,6 +2217,19 @@ mod tests {
     fn wide_fresh_page_answers_smaller_reads() {
         assert!(cache_covers(100, 100, 10, YOUNG, TTL));
         assert!(cache_covers(100, 100, 100, YOUNG, TTL));
+    }
+
+    #[test]
+    fn messages_url_validates_before_cursor() {
+        let ok = messages_url("123", 50, Some("111111111111111111")).unwrap();
+        assert_eq!(ok, "/channels/123/messages?limit=50&before=111111111111111111");
+        // query injection via before is rejected, not spliced
+        assert!(messages_url("123", 50, Some("999&limit=100")).is_err());
+        assert!(messages_url("123", 50, Some("0")).is_err());
+        assert_eq!(
+            messages_url("123", 50, None).unwrap(),
+            "/channels/123/messages?limit=50"
+        );
     }
 
     #[test]
