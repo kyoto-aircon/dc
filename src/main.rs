@@ -18,6 +18,9 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+// phase 4 — profile customisation (`dc profile ...`) lives in src/profile.rs
+pub mod profile;
+
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 const CDP: &str = "http://127.0.0.1:9223";
@@ -1528,6 +1531,10 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+        }
+        // phase 4
+        "profile" => {
+            out.push(profile::run(a, &mut st.ctx)?);
         }
         other => return Err(format!("unknown command {other}")),
     }
