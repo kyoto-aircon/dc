@@ -192,3 +192,37 @@ code on its own is not evidence.
 Deeper detail: `references/cli.md` (daemon internals, token path, failure modes),
 `references/timing.md` (latency budget), `references/typo-correction.md` (a
 search-then-walk correction loop built on `dc`).
+
+## Phase 1 — config files
+
+`dc` reads an optional `dc.toml`. Search order, first hit wins: `--config <path>` >
+`$DC_CONFIG` > `%APPDATA%/dc/dc.toml` (Windows) or `$XDG_CONFIG_HOME/dc/dc.toml` /
+`~/.config/dc/dc.toml`. No file anywhere: built-in defaults, silently — zero-config
+runs exactly as before.
+
+Every setting resolves as `--flag` > environment > config file > built-in default:
+
+| flag | env | config key |
+|---|---|---|
+| `--json` / `--dry-run` / `--fresh` / `--type` | `DC_JSON` / `DC_DRY_RUN` / `DC_FRESH` / `DC_TYPE` | `[defaults] json` / `dry_run` / `fresh` / `typing` |
+| `--timeout N` | `DC_TIMEOUT` | `[defaults] timeout_secs` |
+| `-n N` | `DC_N` | `[defaults] n` |
+| `--width N` | `DC_WIDTH` | `[defaults] width` |
+| `--cdp URL` | `DC_CDP` | `[defaults] cdp` |
+| `--since/--before/--author X` | `DC_SINCE` / `DC_BEFORE` / `DC_AUTHOR` | `[defaults] since` / `before` / `author` |
+| `--listen PORT` | `DC_LISTEN` | `[daemon] port` |
+| `--idle SECS` | `DC_IDLE` | `[daemon] idle_timeout_secs` |
+| — | `DC_CACHE_TTL` | `[defaults] cache_ttl_secs` |
+| — | `DC_AUTO_SPAWN` | `[daemon] auto_spawn` |
+
+`[daemon]` (port 8790, idle_timeout_secs 600, auto_spawn true) is loopback-only, always.
+`auto_spawn = false` runs commands in-process instead of spawning the daemon.
+`[defaults] account`, `[accounts.*]` and `[mcp]` are reserved for later phases — they
+parse fine and are ignored by the CLI.
+
+Tokens in config are references only, top level: `token_env = "VAR"`,
+`token_envfile = "/path"` (raw token line, or KEY=value with DISCORD_TOKEN winning),
+`token_cmd = "pass show discord"` (stdout, first set wins in that order). Effective token
+order: `--token` → `$DISCORD_TOKEN` → `.env` → config reference → CDP. A `token = "..."`
+key or any token-shaped string anywhere in the file makes `dc` warn and exit 2; the
+value is never printed. Prefer env/.env over `--token` (argv is logged) as before.
