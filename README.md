@@ -12,6 +12,7 @@ dc send <ch> <text>                    plain message
 dc reply <ch> <msg_id> <text>          message with an exact quote
 dc del <ch> <msg_id>                   delete own message
 dc poll <ch> --since <id>              only messages newer than id
+dc accounts                            list configured accounts + live identity
 dc stop                                stop the daemon
 dc serve                               run the daemon (auto-spawned)
 ```
@@ -124,6 +125,7 @@ Every setting resolves with the same precedence chain:
 | — | `DC_CACHE_TTL` | `[defaults] cache_ttl_secs` |
 | — | `DC_AUTO_SPAWN` | `[daemon] auto_spawn` |
 | `--token <t>` | `$DISCORD_TOKEN` | `token_env` / `token_cmd` / `token_envfile` (references only, see below) |
+| `--account <id>` | `DC_ACCOUNT` | `[defaults] account` |
 
 Boolean env vars accept `1/true/yes/on` and `0/false/no/off`. `DC_BROWSER` /
 `DC_BROWSER_PROFILE` are unchanged and not config-file keys.
@@ -132,9 +134,79 @@ Boolean env vars accept `1/true/yes/on` and `0/false/no/off`. `DC_BROWSER` /
 client dials), `idle_timeout_secs` (600), and `auto_spawn` (true; when false, commands
 run in-process instead of spawning a daemon). The daemon binds 127.0.0.1 only, always.
 
-`[defaults] account` and the `[accounts.*]` / `[mcp]` sections are reserved for later
-phases: they parse without error, are ignored by the CLI, and stay reachable through
-the same loader.
+`[mcp]` is reserved for the MCP phases: it parses without error, is ignored by the
+CLI, and stays reachable through the same loader.
+
+## Multiple accounts (Phase 3)
+
+The daemon keeps one session per account — its own token, rate-limiter buckets,
+message cache and HTTP agent — so a send routed to account A never touches
+account B's state. Accounts come from `[accounts.<id>]`, each with a token
+REFERENCE (never a literal) and an optional note:
+
+```toml
+[defaults]
+account = "work"                  # default account (optional)
+
+[accounts.work]
+token_env = "WORK_DISCORD_TOKEN"  # or token_envfile = "/run/work-token",
+note = "job account"              # or token_cmd = "pass show discord/work"
+
+[accounts.home]
+token_envfile = "/run/home-token"
+note = "personal"
+```
+
+Each account's reference resolves in memory only, at first use, reusing the
+top-level resolution order (`token_env` → `token_envfile` → `token_cmd`). A
+token literal inside `[accounts.*]` is refused exactly like a top-level one.
+The built-in `"default"` account always exists and keeps the classic token path
+(`--token` → `$DISCORD_TOKEN` → `.env` → top-level config reference → CDP).
+
+Selecting an account, precedence `--flag` > env > config > built-in default:
+
+```
+dc --account work read 123 -n 5        # flag
+DC_ACCOUNT=work dc read 123 -n 5       # env
+[defaults] account = "work"            # config
+```
+
+`dc accounts` lists every account id, its note, whether it is the default, and
+the masked live identity (`username (id)` via `GET /users/@me`). Tokens are
+never printed.
+
+### Daemon protocol v2 and the routing rule
+
+The loopback protocol is one JSON line in, one JSON line out. v2 adds an
+optional `account` field and a version marker:
+
+```
+v1 (old clients): {"argv": ["read", "123"], "token": "..."}
+v2:               {"argv": ["read", "123"], "token": "...", "account": "work", "v": 2}
+reply:            {"ok": true, "out": "..."}   or   {"ok": false, "err": "..."}
+```
+
+Routing rule (enforced daemon-side for every envelope that does not name an
+account, v1 or v2 alike):
+
+- a requested account must be `"default"` or a configured `[accounts.<id>]`;
+  anything else is a clean error, never a silent fallback;
+- no account requested: an explicit `[defaults] account` wins; otherwise exactly
+  one configured account is unambiguous and wins; zero configured accounts means
+  `"default"`; **multiple configured accounts with no default is a clean error**
+  listing the ids — a v1 envelope never gets a silent wrong-account reply;
+- a `v` other than `2` is rejected as an unsupported envelope version.
+
+Inside the daemon, `handle_conn` routes on the envelope's `account` (falling
+back to a `--account` flag inside `argv`) to a per-account `State`; `watch`
+polls the same account's state.
+
+### Unknown flags are forwarded, not fatal
+
+`parse_args` no longer exits with code 2 on an unrecognized dash-flag: the
+token is pushed into the positional `rest` list in order, so subcommand-local
+flags (e.g. Phase 4's `dc profile status hi --emoji x`) reach the subcommand
+parser, which consumes them from `rest`.
 
 Token references in the config file (top level), resolved at runtime and held in memory
 only — first set wins:
@@ -172,7 +244,8 @@ token_env = "DISCORD_TOKEN"
 
 ```
 dc <cmd> ── loopback 127.0.0.1:8790 ──► dc serve (warm)
-                                         ├─ token in memory
+                                         ├─ one session per account (Phase 3):
+                                         │   token, rate buckets, cache
                                          ├─ ureq agent, keep-alive TLS
                                          └─ message cache, 30s TTL
 ```
