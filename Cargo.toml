@@ -10,3 +10,6 @@ toml = "0.8"
 # phase 2: official MCP SDK, stdio server only (no chrono/base64 default features)
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# phase 4: decode/resize/encode for profile avatar/banner data URIs (first heavyweight dep)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

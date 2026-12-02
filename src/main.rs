@@ -25,6 +25,8 @@ pub mod parity;
 pub mod accounts;
 // phase 2
 pub mod mcp;
+// phase 4 — profile customisation (`dc profile ...`) lives in src/profile.rs
+pub mod profile;
 
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -1710,6 +1712,10 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         | "friend-deny" | "block" | "unblock" => return parity::dispatch(a, st),
         // phase 3: list account ids, notes and masked live identities (never tokens)
         "accounts" => return accounts::cmd_accounts(a, st),
+        // phase 4
+        "profile" => {
+            out.push(profile::run(a, &mut st.ctx)?);
+        }
         other => return Err(format!("unknown command {other}")),
     }
     Ok(out.join("\n"))
