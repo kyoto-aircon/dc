@@ -192,3 +192,60 @@ code on its own is not evidence.
 Deeper detail: `references/cli.md` (daemon internals, token path, failure modes),
 `references/timing.md` (latency budget), `references/typo-correction.md` (a
 search-then-walk correction loop built on `dc`).
+
+## Phase 5 — feature parity
+
+New commands (all in `PARITY.md` with endpoints; all write-side ones honor
+`--dry-run`):
+
+```
+dc edit <ch> <msg-id> <text...>              PATCH your own message
+dc react <ch> <msg-id> add|remove <emoji>    reactions (list: no emoji)
+dc react <ch> <msg-id> list
+dc pin <ch> add|remove <msg-id> | list       pins
+dc thread <ch> <msg-id|new> <name> [text...] start a thread, optional first message
+dc treply <ch> <msg-id> <text...>            reply inside a thread
+dc esend <ch> [text...] [embed opts...]       send with an embed
+dc ereply <ch> <msg-id> [text...] [opts...]  reply with an embed
+dc after <ch> <after-id> [-n N]              messages newer than id (forward cursor)
+dc ack <ch> [msg-id]                         mark read
+dc unread [guild]                            last_message_id per channel
+dc user <id|name>                            profile lookup
+dc requests [in|out|all]                     pending friend requests
+dc blocks                                    blocked users
+dc friend-add|friend-accept <id|name>        PUT relationship
+dc friend-deny <id|name>                     DELETE relationship
+dc block|unblock <id|name>
+```
+
+Embed options on `esend`/`ereply` are positional tokens: `title=`, `desc=`,
+`color=#rrggbb` (or `0x…`/decimal), `url=`, `footer=`, `image=`, `thumb=`,
+`field=Name:Value`, `fieldi=Name:Value` (inline field). Everything else is the
+message content, and `@mentions` still expand. `--dry-run` prints the exact
+payload JSON — use it before posting embeds.
+
+Notes:
+
+- `dc after <ch> <id>` is the forward history cursor. `read --before <id>` pages
+  back. A global `--after` flag on `read` itself needs a one-line `parse_args`
+  addition (Phase 1 owns that file); until then use `after`.
+- `unread` cannot give true unread badges: read state is gateway-only over
+  REST, so it lists `last_message_id` per channel — diff that against your own
+  last-seen id. `ack` is the write side (marks read).
+- Reactions take the raw emoji (`dc react <ch> <mid> add 😀`); it is
+  percent-encoded into the path. `list` reads the message's `reactions[]`.
+- Threads: `dc thread <ch> <mid> <name>` starts from a message, `dc thread <ch>
+  new <name>` starts a fresh one in a text channel; the reply prints the new
+  thread channel id — `dc send <thread-id> ...` / `dc treply <thread-id> ...`
+  to talk in it.
+- Relationships: `requests` splits incoming (type 3) vs outgoing (type 4);
+  `friend-add` and `friend-accept` are the same PUT (Discord accepts an
+  incoming request through it); `block` writes `{"type": 2}`. Names resolve
+  through friends/nicks only — pass a raw user id for strangers.
+- Presence (who is online) is gateway-only and stays a non-goal; custom status
+  belongs to Phase 4 (`dc profile status`).
+- Rate limiting is now per-bucket inside the daemon: 429s wait out the parsed
+  Retry-After (header seconds, body `retry_after` s/ms, capped 60 s), global
+  429s park all routes, and same-bucket calls serialize so parallel commands
+  cannot stampede. Expect a write to occasionally take the Retry-After wait —
+  that is the limiter working, not a hang.
