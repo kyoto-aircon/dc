@@ -18,6 +18,9 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+// phase 1
+pub mod config;
+
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 const CDP: &str = "http://127.0.0.1:9223";
@@ -45,48 +48,114 @@ struct Args {
     timeout: u64,
     listen: u16,
     idle: u64,
+    // phase 1: config files — `--config <path>` plus a "was set on the command line"
+    // marker per flag, so env vars and dc.toml can slot in underneath (precedence:
+    // --flag > environment > config file > built-in default)
+    config_path: Option<String>,
+    json_set: bool,
+    dry_run_set: bool,
+    fresh_set: bool,
+    typing_set: bool,
+    timeout_set: bool,
+    cdp_set: bool,
+    width_set: bool,
+    listen_set: bool,
+    idle_set: bool,
+    /// no --flag exists; env DC_CACHE_TTL / [defaults] cache_ttl_secs / built-in 30
+    cache_ttl: u64,
+    /// no --flag exists; env DC_AUTO_SPAWN / [daemon] auto_spawn / built-in true
+    auto_spawn: bool,
+}
+
+impl Args {
+    /// Built-in defaults. parse_args layers explicit flags on top, then env vars and
+    /// dc.toml underneath those (see config::merge_args).
+    fn defaults() -> Args {
+        Args {
+            cmd: String::new(),
+            rest: Vec::new(),
+            json: false,
+            token: None,
+            cdp: CDP.to_string(),
+            n: 10,
+            n_set: false,
+            width: 80,
+            since: None,
+            dry_run: false,
+            typing: false,
+            before: None,
+            author: None,
+            fresh: false,
+            timeout: 60,
+            listen: PORT,
+            idle: IDLE_SECS,
+            // phase 1
+            config_path: None,
+            json_set: false,
+            dry_run_set: false,
+            fresh_set: false,
+            typing_set: false,
+            timeout_set: false,
+            cdp_set: false,
+            width_set: false,
+            listen_set: false,
+            idle_set: false,
+            cache_ttl: 30,
+            auto_spawn: true,
+        }
+    }
 }
 
 fn parse_args(argv: Vec<String>) -> Args {
-    let mut a = Args {
-        cmd: String::new(),
-        rest: Vec::new(),
-        json: false,
-        token: None,
-        cdp: CDP.to_string(),
-        n: 10,
-        n_set: false,
-        width: 80,
-        since: None,
-        dry_run: false,
-        typing: false,
-        before: None,
-        author: None,
-        fresh: false,
-        timeout: 60,
-        listen: PORT,
-        idle: IDLE_SECS,
-    };
+    let mut a = Args::defaults();
     let mut it = argv.into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--json" => a.json = true,
-            "--dry-run" => a.dry_run = true,
-            "--fresh" => a.fresh = true,
-            "--timeout" => a.timeout = it.next().and_then(|v| v.parse().ok()).unwrap_or(60),
+            "--json" => {
+                a.json = true; // phase 1
+                a.json_set = true;
+            }
+            "--dry-run" => {
+                a.dry_run = true; // phase 1
+                a.dry_run_set = true;
+            }
+            "--fresh" => {
+                a.fresh = true; // phase 1
+                a.fresh_set = true;
+            }
+            "--timeout" => {
+                a.timeout = it.next().and_then(|v| v.parse().ok()).unwrap_or(60); // phase 1
+                a.timeout_set = true;
+            }
             "--token" => a.token = it.next(),
-            "--cdp" => a.cdp = it.next().unwrap_or_else(|| CDP.to_string()),
+            "--config" => a.config_path = it.next(), // phase 1
+            "--cdp" => {
+                a.cdp = it.next().unwrap_or_else(|| CDP.to_string()); // phase 1
+                a.cdp_set = true;
+            }
             "--since" => a.since = it.next(),
-            "--listen" => a.listen = it.next().and_then(|v| v.parse().ok()).unwrap_or(PORT),
-            "--idle" => a.idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(IDLE_SECS),
-            "--type" => a.typing = true,
+            "--listen" => {
+                a.listen = it.next().and_then(|v| v.parse().ok()).unwrap_or(PORT); // phase 1
+                a.listen_set = true;
+            }
+            "--idle" => {
+                a.idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(IDLE_SECS); // phase 1
+                a.idle_set = true;
+            }
+            "--type" => {
+                a.typing = true; // phase 1
+                a.typing_set = true;
+            }
             "--before" => a.before = it.next(),
             "--author" => a.author = it.next(),
             "-n" => {
                 a.n = it.next().and_then(|v| v.parse().ok()).unwrap_or(10);
                 a.n_set = true;
             }
-            "--width" => a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80),
+            "--width" => {
+                a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80); // phase 1
+                a.width_set = true;
+            }
             s if s.starts_with('-') => {
                 eprintln!("dc: unknown flag {s}");
                 std::process::exit(2);
@@ -100,6 +169,10 @@ fn parse_args(argv: Vec<String>) -> Args {
             }
         }
     }
+    // phase 1: slot env vars and dc.toml underneath any explicitly passed flag
+    // (precedence: --flag > environment > config file > built-in default)
+    let cfg = config::Config::load(a.config_path.as_deref());
+    config::merge_args(&mut a, &cfg);
     a
 }
 
@@ -1813,6 +1886,10 @@ fn main() {
     // A token from the environment (or --token) is handed to the daemon on every
     // request, so a warm daemon works with no browser at all.
     let env_tok = resolve_token(&a);
+    // phase 1: a dc.toml token reference (token_env/token_cmd/token_envfile) also
+    // resolves here, in memory only — below --token/$DISCORD_TOKEN/.env, above CDP
+    let cfg = config::Config::load(a.config_path.as_deref());
+    let env_tok = env_tok.or_else(|| cfg.resolve_token_reference());
 
     match daemon_roundtrip(&argv, a.listen, env_tok.as_deref()) {
         Ok(out) => {
@@ -1825,7 +1902,11 @@ fn main() {
             std::process::exit(1);
         }
         Err(Reach::Unreachable) => {
-            spawn_daemon(a.listen);
+            // phase 1: [daemon] auto_spawn = false (or DC_AUTO_SPAWN=0) skips the
+            // spawn and runs the command in-process below
+            if a.auto_spawn {
+                spawn_daemon(a.listen);
+            }
             let deadline = Instant::now() + Duration::from_millis(600);
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
@@ -1851,7 +1932,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut st = State::new(Ctx::new(tok, a.cdp.clone()), Duration::from_secs(30));
+    // phase 1: cache TTL from DC_CACHE_TTL / [defaults] cache_ttl_secs / built-in 30
+    let mut st = State::new(Ctx::new(tok, a.cdp.clone()), Duration::from_secs(a.cache_ttl));
     st.ctx.from_cdp = from_cdp;
     match execute(&a, &mut st) {
         Ok(out) => println!("{out}"),
