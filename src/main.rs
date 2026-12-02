@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 // phase 1
 pub mod config;
 pub mod parity;
+// phase 3
+pub mod accounts;
 
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -66,6 +68,11 @@ struct Args {
     cache_ttl: u64,
     /// no --flag exists; env DC_AUTO_SPAWN / [daemon] auto_spawn / built-in true
     auto_spawn: bool,
+    // phase 3: multi-account — `--account <id>` plus a "was set on the command
+    // line" marker; precedence --account > DC_ACCOUNT > [defaults] account >
+    // built-in "default" (resolved daemon-side by the safe routing rule)
+    account: Option<String>,
+    account_set: bool,
 }
 
 impl Args {
@@ -103,6 +110,9 @@ impl Args {
             idle_set: false,
             cache_ttl: 30,
             auto_spawn: true,
+            // phase 3
+            account: None,
+            account_set: false,
         }
     }
 }
@@ -157,9 +167,17 @@ fn parse_args(argv: Vec<String>) -> Args {
                 a.width = it.next().and_then(|v| v.parse().ok()).unwrap_or(80); // phase 1
                 a.width_set = true;
             }
+            // phase 3
+            "--account" => {
+                a.account = it.next();
+                a.account_set = true;
+            }
             s if s.starts_with('-') => {
-                eprintln!("dc: unknown flag {s}");
-                std::process::exit(2);
+                // phase 3: unknown dash-flags are forwarded into `rest` (order
+                // preserved) instead of exit(2), so subcommand-local flags such as
+                // `dc profile status hi --emoji x` (Phase 4) reach the subcommand
+                // parser, which consumes them from rest
+                a.rest.push(s.to_string());
             }
             s => {
                 if a.cmd.is_empty() {
@@ -174,6 +192,17 @@ fn parse_args(argv: Vec<String>) -> Args {
     // (precedence: --flag > environment > config file > built-in default)
     let cfg = config::Config::load(a.config_path.as_deref());
     config::merge_args(&mut a, &cfg);
+
+    // phase 3: --account > DC_ACCOUNT > [defaults] account > built-in "default"
+    // (the built-in "default" itself is resolved daemon-side by the safe routing
+    // rule in accounts::route_account, so an ambiguous multi-account setup is a
+    // clean error rather than a silent wrong-account pick)
+    a.account = accounts::merge_account(
+        a.account,
+        a.account_set,
+        std::env::var("DC_ACCOUNT").ok().filter(|s| !s.is_empty()),
+        cfg.defaults.account.clone(),
+    );
     a
 }
 
@@ -1677,6 +1706,8 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
         "edit" | "react" | "pin" | "thread" | "treply" | "esend" | "ereply" | "after" | "ack"
         | "unread" | "user" | "requests" | "blocks" | "friend-add" | "friend-accept"
         | "friend-deny" | "block" | "unblock" => return parity::dispatch(a, st),
+        // phase 3: list account ids, notes and masked live identities (never tokens)
+        "accounts" => return accounts::cmd_accounts(a, st),
         other => return Err(format!("unknown command {other}")),
     }
     Ok(out.join("\n"))
@@ -1694,14 +1725,15 @@ fn serve(argv: Vec<String>) {
     };
     // Bind and accept immediately: token acquisition (CDP read, browser launch) can
     // take seconds and blocking the accept loop made the first client hang.
-    let tok = resolve_token(&a);
-    let from_cdp = false;
-    let mut st = State::new(
-        Ctx::new(tok.unwrap_or_default(), a.cdp.clone()),
-        Duration::from_secs(30),
-    );
-    st.ctx.from_cdp = from_cdp;
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(st));
+    //
+    // phase 3: one State per account instead of a single shared one. The built-in
+    // "default" account comes from the existing token path (env/.env now, CDP
+    // lazily on first use); each configured [accounts.<id>] gets its own State
+    // whose token reference resolves in memory at first use. Per-account Ctx
+    // means per-account rate buckets (Phase 5 Limiter) and caches.
+    let cfg = config::Config::load(a.config_path.as_deref());
+    let accts = std::sync::Arc::new(accounts::Accounts::new(&a, &cfg));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(accts.initial_map()));
     let idle = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
 
     listener.set_nonblocking(true).ok();
@@ -1710,9 +1742,10 @@ fn serve(argv: Vec<String>) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let s = shared.clone();
+                let ac = accts.clone();
                 let i = idle.clone();
                 let port = a.listen;
-                std::thread::spawn(move || handle_conn(stream, s, i, port));
+                std::thread::spawn(move || handle_conn(stream, s, ac, i, port));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let since = *idle.lock().unwrap();
@@ -1730,8 +1763,14 @@ fn serve(argv: Vec<String>) {
 /// Holding the lock for the whole timeout starves every other client (measured: a 20s
 /// watch pushed concurrent reads to 19-52s).
 fn watch_loop(
-    shared: &std::sync::Arc<std::sync::Mutex<State>>,
+    shared: &std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, State>>,
+    >,
     ra: &Args,
+    // phase 3: which account's State to poll
+    target: &str,
+    accts: &accounts::Accounts,
+    envelope_tok: Option<&str>,
 ) -> Result<String, String> {
     let since_raw = ra
         .since
@@ -1742,14 +1781,17 @@ fn watch_loop(
 
     let ch = {
         let mut g = shared.lock().map_err(|_| "state poisoned".to_string())?;
-        resolve_channel(&mut g.ctx, need(ra, 0)?)?
+        let st = accts.ensure(&mut g, target);
+        accounts::ensure_token(st, ra, accts, target, envelope_tok)?;
+        resolve_channel(&mut st.ctx, need(ra, 0)?)?
     };
     let deadline = Instant::now() + Duration::from_secs(ra.timeout);
     loop {
         let fresh = {
             let mut g = shared.lock().map_err(|_| "state poisoned".to_string())?;
-            g.refresh(&ch, Duration::from_millis(1500))?;
-            let list = g.cached(&ch);
+            let st = accts.ensure(&mut g, target);
+            st.refresh(&ch, Duration::from_millis(1500))?;
+            let list = st.cached(&ch);
             list.into_iter()
                 .filter(|m| id_of(m).parse::<u128>().unwrap_or(0) > since)
                 .collect::<Vec<Value>>()
@@ -1777,9 +1819,19 @@ fn watch_loop(
 }
 
 /// One connection: read a JSON request line, run it, write a JSON reply line.
+///
+/// phase 3: the shared state is a per-account map (`account id -> State`). The
+/// request envelope is v2 (`{"argv":[...], "account":"work", "v":2}`); v1
+/// envelopes (no `v`) are accepted and routed by the same safe rule. Routing is
+/// a pure fn (`accounts::route_envelope`) over (envelope, configured ids) ->
+/// target id; an unknown or ambiguous account is a clean error reply, never a
+/// silent wrong-account execution.
 fn handle_conn(
     mut stream: TcpStream,
-    shared: std::sync::Arc<std::sync::Mutex<State>>,
+    shared: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, State>>,
+    >,
+    accts: std::sync::Arc<accounts::Accounts>,
     idle: std::sync::Arc<std::sync::Mutex<Instant>>,
     listen: u16,
 ) {
@@ -1806,20 +1858,46 @@ fn handle_conn(
         let _ = stream.flush();
         std::process::exit(0);
     }
-    let argv_req: Vec<String> = req
-        .get("argv")
-        .and_then(Value::as_array)
-        .map(|v| {
-            v.iter()
-                .map(|x| x.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut ra = parse_args(argv_req);
+    // phase 3: envelope v2 — optional "account" plus the "v" version marker
+    let env = match accounts::parse_envelope(&req) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = stream.write_all(format!("{}
+", json!({"ok": false, "err": e})).as_bytes());
+            return;
+        }
+    };
+    if let Err(e) = accounts::check_version(env.v) {
+        let _ = stream.write_all(format!("{}
+", json!({"ok": false, "err": e})).as_bytes());
+        return;
+    }
+    let mut ra = parse_args(env.argv.clone());
     ra.listen = listen;
 
+    // phase 3 routing: the envelope's "account" wins, then a --account flag
+    // inside argv; the pure decision never falls back silently
+    let requested = env
+        .account
+        .clone()
+        .or_else(|| accounts::account_flag_in_argv(&env.argv))
+        .or_else(|| ra.account.clone());
+    let target = match accounts::route_account(
+        requested.as_deref(),
+        &accts.ids(),
+        accts.explicit_default(),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = stream.write_all(format!("{}
+", json!({"ok": false, "err": e})).as_bytes());
+            return;
+        }
+    };
+    ra.account = Some(target.clone());
+
     let reply = if ra.cmd == "watch" {
-        match watch_loop(&shared, &ra) {
+        match watch_loop(&shared, &ra, &target, &accts, env.token.as_deref()) {
             Ok(o) => json!({"ok": true, "out": o}),
             Err(e) => json!({"ok": false, "err": e}),
         }
@@ -1828,32 +1906,15 @@ fn handle_conn(
             Ok(g) => g,
             Err(_) => return,
         };
-        if let Some(t) = req.get("token").and_then(Value::as_str) {
-            if !t.is_empty() {
-                guard.ctx.tok = t.to_string();
-                guard.ctx.from_cdp = false;
-            }
+        // phase 3: run against the routed account's own State only
+        let st = accts.ensure(&mut guard, &target);
+        if let Err(e) = accounts::ensure_token(st, &ra, &accts, &target, env.token.as_deref()) {
+            let msg = json!({"ok": false, "err": e});
+            let _ = stream.write_all(format!("{msg}
+").as_bytes());
+            return;
         }
-        if guard.ctx.tok.is_empty() {
-            match acquire_token(&ra, true) {
-                Ok((t, cdp)) => {
-                    guard.ctx.tok = t;
-                    guard.ctx.from_cdp = cdp;
-                }
-                Err(e) => {
-                    let msg = json!({"ok": false, "err": e});
-                    let _ = stream.write_all(
-                        format!(
-                            "{msg}
-"
-                        )
-                        .as_bytes(),
-                    );
-                    return;
-                }
-            }
-        }
-        match execute(&ra, &mut guard) {
+        match execute(&ra, st) {
             Ok(o) => json!({"ok": true, "out": o}),
             Err(e) => json!({"ok": false, "err": e}),
         }
@@ -1869,7 +1930,14 @@ enum Reach {
     Error(String),
 }
 
-fn daemon_roundtrip(argv: &[String], port: u16, token: Option<&str>) -> Result<String, Reach> {
+fn daemon_roundtrip(
+    argv: &[String],
+    port: u16,
+    token: Option<&str>,
+    // phase 3: requested account id for the envelope v2 "account" field
+    // (read client-side from --account / DC_ACCOUNT / [defaults] account)
+    account: Option<&str>,
+) -> Result<String, Reach> {
     let mut s = TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().unwrap(),
         Duration::from_millis(250),
@@ -1884,10 +1952,8 @@ fn daemon_roundtrip(argv: &[String], port: u16, token: Option<&str>) -> Result<S
         }
     }
     s.set_read_timeout(Some(Duration::from_secs(wait))).ok();
-    let body = match token {
-        Some(t) => json!({"argv": argv, "token": t}),
-        None => json!({"argv": argv}),
-    };
+    // phase 3: envelope v2 — version marker always, "account"/"token" when known
+    let body = accounts::build_envelope(argv, token, account);
     s.write_all(format!("{body}\n").as_bytes())
         .map_err(|e| Reach::Error(format!("daemon write: {e}")))?;
     let mut line = String::new();
@@ -1960,13 +2026,15 @@ fn main() {
 
     // A token from the environment (or --token) is handed to the daemon on every
     // request, so a warm daemon works with no browser at all.
-    let env_tok = resolve_token(&a);
     // phase 1: a dc.toml token reference (token_env/token_cmd/token_envfile) also
     // resolves here, in memory only — below --token/$DISCORD_TOKEN/.env, above CDP
     let cfg = config::Config::load(a.config_path.as_deref());
-    let env_tok = env_tok.or_else(|| cfg.resolve_token_reference());
+    // phase 3: the token is resolved for the REQUESTED account — a named
+    // [accounts.<id>] resolves its own reference only, never the default's
+    let env_tok = accounts::client_token(&a, &cfg);
+    let account = a.account.clone();
 
-    match daemon_roundtrip(&argv, a.listen, env_tok.as_deref()) {
+    match daemon_roundtrip(&argv, a.listen, env_tok.as_deref(), account.as_deref()) {
         Ok(out) => {
             println!("{out}");
             return;
@@ -1985,7 +2053,7 @@ fn main() {
             let deadline = Instant::now() + Duration::from_millis(600);
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
-                match daemon_roundtrip(&argv, a.listen, env_tok.as_deref()) {
+                match daemon_roundtrip(&argv, a.listen, env_tok.as_deref(), account.as_deref()) {
                     Ok(out) => {
                         println!("{out}");
                         return;
@@ -2000,7 +2068,9 @@ fn main() {
         }
     }
 
-    let (tok, from_cdp) = match acquire_token(&a, true) {
+    // phase 3: in-process fallback resolves the requested account's token
+    // (a named account only ever its own reference; default keeps env/CDP)
+    let (tok, from_cdp) = match accounts::inprocess_token(&a, &cfg) {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("dc: {e}");
@@ -2052,5 +2122,43 @@ mod tests {
         assert!(cache_covers(8, 25, 10, YOUNG, TTL));
         // but it still cannot answer a read wider than the request it came from
         assert!(!cache_covers(8, 25, 30, YOUNG, TTL));
+    }
+
+    #[test]
+    fn unknown_flags_forward_into_rest_in_order() {
+        // phase 3: subcommand-local flags (e.g. Phase 4's `dc profile status hi
+        // --emoji x`) are forwarded into rest, not exit(2)'d
+        let a = parse_args(vec![
+            "profile".into(),
+            "status".into(),
+            "hi".into(),
+            "--emoji".into(),
+            "x".into(),
+        ]);
+        assert_eq!(a.cmd, "profile");
+        assert_eq!(a.rest, vec!["status", "hi", "--emoji", "x"]);
+        // a leading unknown flag lands at the front of rest, order preserved
+        let a = parse_args(vec!["--foo".into(), "read".into(), "123".into(), "--bar".into()]);
+        assert_eq!(a.cmd, "read");
+        assert_eq!(a.rest, vec!["--foo", "123", "--bar"]);
+    }
+
+    #[test]
+    fn account_flag_parses_into_args() {
+        // phase 3: --account is a known flag, consumed like the others
+        let a = parse_args(vec![
+            "read".into(),
+            "123".into(),
+            "--account".into(),
+            "work".into(),
+        ]);
+        assert_eq!(a.cmd, "read");
+        assert_eq!(a.rest, vec!["123"]);
+        assert_eq!(a.account.as_deref(), Some("work"));
+        assert!(a.account_set);
+        // absent -> None, not set
+        let a = parse_args(vec!["me".into()]);
+        assert_eq!(a.account, None);
+        assert!(!a.account_set);
     }
 }
