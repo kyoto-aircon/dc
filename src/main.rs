@@ -18,6 +18,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+pub mod parity;
+
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
 const CDP: &str = "http://127.0.0.1:9223";
@@ -380,64 +382,115 @@ fn token_from_cdp(base: &str) -> Result<String, String> {
 // ----------------------------------------------------------------------- REST
 const AUTH_REJECTED: &str = "auth rejected";
 
+/// Request body for `api_core`: JSON, or a raw byte body (multipart uploads).
+enum Payload<'a> {
+    Json(Option<Value>),
+    Bytes(&'a str, &'a [u8]),
+}
+
+/// Collect response headers as lowercased (name, value) pairs for the limiter.
+fn collect_headers(r: &ureq::Response) -> Vec<(String, String)> {
+    r.headers_names()
+        .iter()
+        .filter_map(|n| r.header(n).map(|v| (n.clone(), v.to_string())))
+        .collect()
+}
+
 fn api(
     agent: &ureq::Agent,
+    lim: &parity::Limiter,
     method: &str,
     path: &str,
     body: Option<Value>,
     tok: &str,
 ) -> Result<Value, String> {
-    for attempt in 0..3 {
+    api_core(agent, lim, method, path, &Payload::Json(body), tok)
+}
+
+/// Single HTTP entry point. The rate-limit policy itself lives in `parity`
+/// (pure decision fns + `Limiter`); this function only wires it: one
+/// serialization lock per bucket is held across the request (and across any
+/// 429 backoff), the known bucket window is waited out before sending, and
+/// every response is observed so the next call in the same bucket is paced.
+fn api_core(
+    agent: &ureq::Agent,
+    lim: &parity::Limiter,
+    method: &str,
+    path: &str,
+    payload: &Payload,
+    tok: &str,
+) -> Result<Value, String> {
+    use parity::RetryAction;
+    let route = parity::bucket_key(method, path);
+    const MAX_ATTEMPTS: u8 = 5;
+    let ser = lim.serialization_lock(&route);
+    let _ser = ser.lock().map_err(|_| "limiter lock poisoned".to_string())?;
+    let mut attempt: u8 = 0;
+    loop {
+        attempt += 1;
+        lim.wait_global();
+        if let Some(wait) = lim.check_window(&route) {
+            std::thread::sleep(wait);
+        }
         let req = agent
             .request(method, &format!("{API}{path}"))
             .set("Authorization", tok)
             .set("Accept", "application/json");
-        let resp = if let Some(b) = body.clone() {
-            req.set("Content-Type", "application/json").send_json(b)
-        } else {
-            req.call()
+        let resp = match payload {
+            Payload::Json(b) => match b {
+                Some(v) => req.set("Content-Type", "application/json").send_json(v.clone()),
+                None => req.call(),
+            },
+            Payload::Bytes(ct, bytes) => req.set("Content-Type", ct).send_bytes(bytes),
         };
         match resp {
             Ok(r) => {
+                let status = r.status();
+                let headers = collect_headers(&r);
                 let text = r.into_string().map_err(|e| format!("body: {e}"))?;
+                lim.observe(&route, &headers, status, "");
                 if text.is_empty() {
                     return Ok(Value::Null);
                 }
                 return serde_json::from_str(&text).map_err(|e| format!("json: {e}"));
             }
             Err(ureq::Error::Status(code, r)) => {
+                let headers = collect_headers(&r);
                 let text = r.into_string().unwrap_or_default();
-                if code == 429 {
-                    let wait = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| v.get("retry_after").and_then(Value::as_f64))
-                        .unwrap_or(1.0)
-                        .min(10.0);
-                    std::thread::sleep(Duration::from_secs_f64(wait + 0.2));
-                    if attempt == 2 {
-                        return Err("rate limited — gave up".into());
+                lim.observe(&route, &headers, code, &text);
+                match parity::decide(code, &headers, &text, attempt, MAX_ATTEMPTS) {
+                    RetryAction::Wait(d) => {
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|x| x.subsec_nanos() as u64)
+                            .unwrap_or(0);
+                        std::thread::sleep(d + Duration::from_millis(50 + nanos % 150));
+                        continue;
                     }
-                    continue;
+                    RetryAction::Fail => {
+                        if code == 429 {
+                            return Err("rate limited — gave up".into());
+                        }
+                        if code == 401 || code == 403 {
+                            return Err(format!(
+                                "{AUTH_REJECTED} ({code}) — token invalid or expired: check DISCORD_TOKEN, or log in again in the debug browser"
+                            ));
+                        }
+                        return Err(format!(
+                            "http {code} on {method} {path}: {}",
+                            &text[..text.len().min(200)]
+                        ));
+                    }
                 }
-                if code == 401 || code == 403 {
-                    return Err(format!(
-                        "{AUTH_REJECTED} ({code}) — token invalid or expired: check DISCORD_TOKEN, or log in again in the debug browser"
-                    ));
-                }
-                return Err(format!(
-                    "http {code} on {method} {path}: {}",
-                    &text[..text.len().min(200)]
-                ));
             }
             Err(e) => {
-                if attempt == 2 {
+                if attempt >= 3 {
                     return Err(format!("network: {e}"));
                 }
                 std::thread::sleep(Duration::from_millis(700));
             }
         }
     }
-    Err("request failed".into())
 }
 
 // ------------------------------------------------------------------- helpers
@@ -448,6 +501,9 @@ struct Ctx {
     /// true only when `tok` came from the debug browser, so a 401 can be retried
     /// with a freshly read token instead of failing the user's own token
     from_cdp: bool,
+    /// per-account rate limiter; Phase 3 gives each account its own Ctx and
+    /// gets per-account buckets without restructuring
+    limiter: parity::Limiter,
 }
 
 impl Ctx {
@@ -461,6 +517,7 @@ impl Ctx {
             tok,
             cdp,
             from_cdp: false,
+            limiter: parity::Limiter::new(),
         }
     }
 
@@ -473,11 +530,44 @@ impl Ctx {
 
     fn call(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         let tok = self.tok.clone();
-        match api(&self.agent, method, path, body.clone(), &tok) {
+        match api(&self.agent, &self.limiter, method, path, body.clone(), &tok) {
             Err(e) if e.starts_with(AUTH_REJECTED) && self.from_cdp => {
                 self.reauth()?;
                 let tok = self.tok.clone();
-                api(&self.agent, method, path, body, &tok)
+                api(&self.agent, &self.limiter, method, path, body, &tok)
+            }
+            other => other,
+        }
+    }
+
+    /// Raw-body variant (multipart upload); same limiter, retries and reauth.
+    fn call_bytes(
+        &mut self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<Value, String> {
+        let tok = self.tok.clone();
+        match api_core(
+            &self.agent,
+            &self.limiter,
+            method,
+            path,
+            &Payload::Bytes(content_type, bytes),
+            &tok,
+        ) {
+            Err(e) if e.starts_with(AUTH_REJECTED) && self.from_cdp => {
+                self.reauth()?;
+                let tok = self.tok.clone();
+                api_core(
+                    &self.agent,
+                    &self.limiter,
+                    method,
+                    path,
+                    &Payload::Bytes(content_type, bytes),
+                    &tok,
+                )
             }
             other => other,
         }
@@ -526,26 +616,12 @@ fn upload(ctx: &mut Ctx, ch: &str, path: &str, caption: &str) -> Result<Value, S
     body.extend_from_slice(&bytes);
     body.extend_from_slice(format!("{CRLF}--{boundary}--{CRLF}").as_bytes());
 
-    let url = format!("{API}/channels/{ch}/messages");
-    let req = ctx
-        .agent
-        .request("POST", &url)
-        .set("Authorization", &ctx.tok)
-        .set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        );
-    match req.send_bytes(&body) {
-        Ok(r) => {
-            let txt = r.into_string().unwrap_or_default();
-            serde_json::from_str(&txt).map_err(|e| format!("json: {e}"))
-        }
-        Err(ureq::Error::Status(code, r)) => {
-            let t = r.into_string().unwrap_or_default();
-            Err(format!("upload {code}: {}", &t[..t.len().min(160)]))
-        }
-        Err(e) => Err(format!("upload: {e}")),
-    }
+    ctx.call_bytes(
+        "POST",
+        &format!("/channels/{ch}/messages"),
+        &format!("multipart/form-data; boundary={boundary}"),
+        &body,
+    )
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -832,11 +908,7 @@ fn expand_mentions(c: &mut Ctx, text: &str) -> String {
             out.push(' ');
         }
         if let Some(tok) = chunk.strip_prefix('@') {
-            let bare: String = tok
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
-                .collect();
-            let rest = &tok[bare.len()..];
+            let (bare, rest) = parity::split_mention(tok);
             let key = bare.to_lowercase();
             if !bare.is_empty() && key != "everyone" && key != "here" {
                 let direct = nicks.get(&key).cloned();
@@ -1529,6 +1601,10 @@ fn execute(a: &Args, st: &mut State) -> Result<String, String> {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+        // phase 5
+        "edit" | "react" | "pin" | "thread" | "treply" | "esend" | "ereply" | "after" | "ack"
+        | "unread" | "user" | "requests" | "blocks" | "friend-add" | "friend-accept"
+        | "friend-deny" | "block" | "unblock" => return parity::dispatch(a, st),
         other => return Err(format!("unknown command {other}")),
     }
     Ok(out.join("\n"))
