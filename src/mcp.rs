@@ -1,0 +1,856 @@
+// phase 2 — MCP support (v0): `dc mcp` runs a stdio MCP server (rmcp, the official
+// Rust SDK) that is a THIN CLIENT of the same loopback daemon the CLI uses. A tool
+// call is mapped to the exact argv the CLI would send, forwarded with
+// daemon_roundtrip, and the daemon's reply text becomes the tool result.
+//
+// Token rule: no tool path can reach the token. Tools never take or return it,
+// daemon_roundtrip is always called with token=None here, and the daemon resolves
+// and holds the token itself. serve / stop / watch internals / attach are never
+// exposed (attach would put local file paths on the MCP surface).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rmcp::model::{
+    CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    Implementation, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    Tool as RmcpTool, ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData, ServerHandler, ServiceExt};
+use serde_json::{json, Map, Value};
+
+use crate::config::Config;
+use crate::{daemon_roundtrip, spawn_daemon, Reach};
+
+// ---------------------------------------------------------------- registry
+/// Tool groups. Phase 6 maps these onto the `[mcp]` group toggles
+/// (read / write / customisation / admin) of the policy matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolGroup {
+    Read,
+    Write,
+}
+
+/// One MCP tool definition. `to_argv` is a PURE mapping from the tool's JSON
+/// arguments to the argv the CLI would send the daemon — unit-testable with no
+/// server and no network. Phase 6 filters and re-annotates `tool_registry()`
+/// through the `[mcp]` policy matrix.
+pub struct ToolDef {
+    /// MCP tool name, e.g. "discord_read".
+    pub name: &'static str,
+    pub group: ToolGroup,
+    pub description: &'static str,
+    /// readOnlyHint — the tool does not modify its environment.
+    pub read_only: bool,
+    /// destructiveHint — the tool may perform destructive updates.
+    pub destructive: bool,
+    /// JSON Schema object for the tool's arguments.
+    pub input_schema: Value,
+    pub to_argv: fn(&Value) -> Result<Vec<String>, String>,
+}
+
+/// The v0 tool surface, built from existing CLI commands. Never add serve, stop,
+/// watch internals, or attach here.
+pub fn tool_registry() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "discord_me",
+            group: ToolGroup::Read,
+            description: "Who the token belongs to: id, username, global_name. Maps to `dc me`.",
+            read_only: true,
+            destructive: false,
+            input_schema: obj(json!({ "json": bool_prop("return one JSON object instead of text (default true)") }), &[]),
+            to_argv: map_me,
+        },
+        ToolDef {
+            name: "discord_dms",
+            group: ToolGroup::Read,
+            description: "DM / group channels with ids. Maps to `dc dms`.",
+            read_only: true,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "limit": int_prop(1, 1000, "max channels to list (default 10)"),
+                    "json": bool_prop("return a JSON array (default true)"),
+                }),
+                &[],
+            ),
+            to_argv: map_dms,
+        },
+        ToolDef {
+            name: "discord_channels",
+            group: ToolGroup::Read,
+            description: "Channels of one guild (server). Maps to `dc channels <guild> [needle]`.",
+            read_only: true,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "guild": str_prop("guild (server) id, or a name substring `dc guilds` resolves"),
+                    "needle": str_prop("optional channel-name filter"),
+                }),
+                &["guild"],
+            ),
+            to_argv: map_channels,
+        },
+        ToolDef {
+            name: "discord_read",
+            group: ToolGroup::Read,
+            description: "Recent messages of a channel, oldest first: `id author: text`. Maps to `dc read`.",
+            read_only: true,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "limit": int_prop(1, 100, "messages to return (default 10; omit for the cached default read)"),
+                    "fresh": bool_prop("bypass the daemon's 30 s cache (default false)"),
+                    "before": str_prop("page backwards from this message id"),
+                    "json": bool_prop("return a JSON array of message rows (default true)"),
+                }),
+                &["channel"],
+            ),
+            to_argv: map_read,
+        },
+        ToolDef {
+            name: "discord_find",
+            group: ToolGroup::Read,
+            description: "Id of the newest message containing a substring, within the last 100. Maps to `dc find`.",
+            read_only: true,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "needle": str_prop("case-insensitive substring to find"),
+                    "json": bool_prop("return a JSON object (default true)"),
+                }),
+                &["channel", "needle"],
+            ),
+            to_argv: map_find,
+        },
+        ToolDef {
+            name: "discord_poll",
+            group: ToolGroup::Read,
+            description: "Messages newer than `since`, returned immediately (non-blocking). Maps to `dc poll`.",
+            read_only: true,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "since": str_prop("numeric message id; only newer messages are returned"),
+                    "json": bool_prop("return a JSON array (default true)"),
+                }),
+                &["channel", "since"],
+            ),
+            to_argv: map_poll,
+        },
+        ToolDef {
+            name: "discord_send",
+            group: ToolGroup::Write,
+            description: "Post a plain message. Maps to `dc send`. dry_run defaults to TRUE: the payload is returned, nothing is posted, unless dry_run is explicitly false.",
+            read_only: false,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "text": str_prop("message text; @alias/@friend mentions are expanded"),
+                    "dry_run": bool_prop("print the payload instead of posting (default TRUE)"),
+                    "typing": bool_prop("show a typing indicator first (default false)"),
+                    "json": bool_prop("return a JSON object (default true)"),
+                }),
+                &["channel", "text"],
+            ),
+            to_argv: map_send,
+        },
+        ToolDef {
+            name: "discord_reply",
+            group: ToolGroup::Write,
+            description: "Post a message quoting an exact message id. Maps to `dc reply`. dry_run defaults to TRUE unless dry_run is explicitly false.",
+            read_only: false,
+            destructive: false,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "message_id": str_prop("numeric id of the message to quote"),
+                    "text": str_prop("message text; @alias/@friend mentions are expanded"),
+                    "dry_run": bool_prop("print the payload instead of posting (default TRUE)"),
+                    "typing": bool_prop("show a typing indicator first (default false)"),
+                    "json": bool_prop("return a JSON object (default true)"),
+                }),
+                &["channel", "message_id", "text"],
+            ),
+            to_argv: map_reply,
+        },
+        ToolDef {
+            name: "discord_del",
+            group: ToolGroup::Write,
+            description: "Delete one of your own messages. Maps to `dc del`. Destructive: hosts should gate this tool.",
+            read_only: false,
+            destructive: true,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "message_id": str_prop("numeric id of your own message to delete"),
+                    "json": bool_prop("return a JSON object (default true)"),
+                }),
+                &["channel", "message_id"],
+            ),
+            to_argv: map_del,
+        },
+        ToolDef {
+            name: "discord_typing",
+            group: ToolGroup::Write,
+            description: "Show a typing indicator in a channel for ~10 s; posts nothing. Maps to `dc typing`.",
+            read_only: false,
+            destructive: false,
+            input_schema: obj(json!({ "channel": channel_prop() }), &["channel"]),
+            to_argv: map_typing,
+        },
+    ]
+}
+
+fn to_rmcp_tool(def: &ToolDef) -> RmcpTool {
+    let schema = def.input_schema.as_object().cloned().unwrap_or_default();
+    RmcpTool::new(def.name, def.description, Arc::new(schema)).with_annotations(
+        ToolAnnotations::from_raw(
+            None,
+            Some(def.read_only),
+            Some(def.destructive),
+            None,
+            None,
+        ),
+    )
+}
+
+// ------------------------------------------------------------- argv mapping
+// All mappers are pure: JSON arguments in, the CLI argv out, or a validation
+// error. They never touch the network, the daemon, or the token.
+
+fn as_object(args: &Value) -> Result<&Map<String, Value>, String> {
+    args.as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())
+}
+
+fn check_keys(args: &Value, allowed: &[&str]) -> Result<(), String> {
+    let o = as_object(args)?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!(
+                "unknown field '{k}' (allowed: {})",
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn req_str(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("field '{key}' is required and must be a non-empty string"))
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("field '{key}' must be a boolean")),
+    }
+}
+
+fn opt_int(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n >= min && *n <= max)
+            .map(Some)
+            .ok_or_else(|| format!("field '{key}' must be an integer in {min}..={max}")),
+    }
+}
+
+/// `json` output flag, default true (MCP consumers want machine-readable text).
+fn json_flag(args: &Value) -> Result<bool, String> {
+    Ok(opt_bool(args, "json")?.unwrap_or(true))
+}
+
+/// Message ids are snowflakes: numeric.
+fn req_id(args: &Value, key: &str) -> Result<String, String> {
+    let s = req_str(args, key)?;
+    if s.parse::<u128>().is_err() {
+        return Err(format!("field '{key}' must be a numeric message id"));
+    }
+    Ok(s)
+}
+
+fn map_me(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["json"])?;
+    let mut argv = vec!["me".to_string()];
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_dms(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["limit", "json"])?;
+    let mut argv = vec!["dms".to_string()];
+    if let Some(n) = opt_int(args, "limit", 1, 1000)? {
+        argv.push("-n".to_string());
+        argv.push(n.to_string());
+    }
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_channels(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["guild", "needle"])?;
+    let mut argv = vec!["channels".to_string(), req_str(args, "guild")?];
+    if let Some(needle) = opt_str(args, "needle") {
+        argv.push(needle);
+    }
+    Ok(argv)
+}
+
+fn map_read(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "limit", "fresh", "before", "json"])?;
+    let mut argv = vec!["read".to_string(), req_str(args, "channel")?];
+    if let Some(n) = opt_int(args, "limit", 1, 100)? {
+        argv.push("-n".to_string());
+        argv.push(n.to_string());
+    }
+    if opt_bool(args, "fresh")?.unwrap_or(false) {
+        argv.push("--fresh".to_string());
+    }
+    if args.get("before").is_some() {
+        argv.push("--before".to_string());
+        argv.push(req_id(args, "before")?);
+    }
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_find(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "needle", "json"])?;
+    let mut argv = vec![
+        "find".to_string(),
+        req_str(args, "channel")?,
+        req_str(args, "needle")?,
+    ];
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_poll(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "since", "json"])?;
+    let mut argv = vec![
+        "poll".to_string(),
+        req_str(args, "channel")?,
+        "--since".to_string(),
+        req_id(args, "since")?,
+    ];
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_send(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "text", "dry_run", "typing", "json"])?;
+    let mut argv = vec![
+        "send".to_string(),
+        req_str(args, "channel")?,
+        req_str(args, "text")?,
+    ];
+    // v0: writes default to dry_run — only an explicit dry_run=false posts
+    if opt_bool(args, "dry_run")?.unwrap_or(true) {
+        argv.push("--dry-run".to_string());
+    }
+    if opt_bool(args, "typing")?.unwrap_or(false) {
+        argv.push("--type".to_string());
+    }
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_reply(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "message_id", "text", "dry_run", "typing", "json"])?;
+    let mut argv = vec![
+        "reply".to_string(),
+        req_str(args, "channel")?,
+        req_id(args, "message_id")?,
+        req_str(args, "text")?,
+    ];
+    // v0: writes default to dry_run — only an explicit dry_run=false posts
+    if opt_bool(args, "dry_run")?.unwrap_or(true) {
+        argv.push("--dry-run".to_string());
+    }
+    if opt_bool(args, "typing")?.unwrap_or(false) {
+        argv.push("--type".to_string());
+    }
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_del(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "message_id", "json"])?;
+    let mut argv = vec![
+        "del".to_string(),
+        req_str(args, "channel")?,
+        req_id(args, "message_id")?,
+    ];
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
+fn map_typing(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel"])?;
+    Ok(vec!["typing".to_string(), req_str(args, "channel")?])
+}
+
+// ------------------------------------------------------------ schema helpers
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn str_prop(desc: &str) -> Value {
+    json!({ "type": "string", "description": desc })
+}
+
+fn bool_prop(desc: &str) -> Value {
+    json!({ "type": "boolean", "description": desc })
+}
+
+fn int_prop(min: u64, max: u64, desc: &str) -> Value {
+    json!({ "type": "integer", "minimum": min, "maximum": max, "description": desc })
+}
+
+fn channel_prop() -> Value {
+    str_prop("channel id, `me`, or a case-insensitive substring of a DM/group name")
+}
+
+// ------------------------------------------------------------- config gate
+/// v0 honours only `[mcp] enabled` (default true). The full policy matrix
+/// (group toggles, per-tool overrides, allowed_accounts) is phase 6.
+pub fn mcp_enabled(mcp: &toml::Value) -> Result<bool, String> {
+    match mcp.get("enabled") {
+        None => Ok(true),
+        Some(toml::Value::Boolean(b)) => Ok(*b),
+        Some(_) => Err("dc: config key 'mcp.enabled' must be a boolean".to_string()),
+    }
+}
+
+// ---------------------------------------------------------- daemon client
+/// Same dance as main(): try the warm daemon; when nothing listens, spawn one and
+/// retry for 600 ms. The token never crosses this path — daemon_roundtrip is
+/// always called with token=None; the daemon resolves and holds it.
+fn roundtrip_with_spawn(argv: &[String], port: u16, auto_spawn: bool) -> Result<String, String> {
+    match daemon_roundtrip(argv, port, None) {
+        Ok(out) => Ok(out),
+        Err(Reach::Error(e)) => Err(e),
+        Err(Reach::Unreachable) => {
+            if auto_spawn {
+                spawn_daemon(port);
+            }
+            let deadline = Instant::now() + Duration::from_millis(600);
+            loop {
+                std::thread::sleep(Duration::from_millis(25));
+                match daemon_roundtrip(argv, port, None) {
+                    Ok(out) => return Ok(out),
+                    Err(Reach::Error(e)) => return Err(e),
+                    Err(Reach::Unreachable) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "no daemon on 127.0.0.1:{port} (auto_spawn={auto_spawn})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- server
+struct McpServer {
+    port: u16,
+    auto_spawn: bool,
+    tools: Vec<ToolDef>,
+}
+
+impl ServerHandler for McpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("dc", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Discord tools backed by the local dc daemon on 127.0.0.1. \
+                 send/reply default to dry_run=true; del is destructive. \
+                 The token never leaves the daemon.",
+            )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        // phase 6: apply mcp_policy to the tool list here — filter self.tools against
+        // the [mcp] matrix (group toggles read/write/customisation/admin plus
+        // [mcp.tools.<name>] enabled / dry_run_default / annotation overrides), so a
+        // disabled tool is ABSENT from tools/list, not merely discouraged.
+        let tools = self.tools.iter().map(to_rmcp_tool).collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.as_ref();
+        let Some(def) = self.tools.iter().find(|t| t.name == name) else {
+            return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
+        };
+        let args = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let argv = match (def.to_argv)(&args) {
+            Ok(argv) => argv,
+            Err(e) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "invalid arguments for {name}: {e}"
+                ))])
+                .into());
+            }
+        };
+        // the loopback round trip is blocking; keep it off the async executor
+        let port = self.port;
+        let auto_spawn = self.auto_spawn;
+        let joined =
+            tokio::task::spawn_blocking(move || roundtrip_with_spawn(&argv, port, auto_spawn))
+                .await;
+        let result = match joined {
+            Ok(r) => r,
+            Err(e) => Err(format!("tool dispatch failed: {e}")),
+        };
+        match result {
+            // daemon replied {"ok":true,"out":...}: the text is the tool result
+            Ok(out) => Ok(CallToolResult::success(vec![ContentBlock::text(out)]).into()),
+            // daemon replied {"ok":false,"err":...} (or is unreachable): MCP tool error
+            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into()),
+        }
+    }
+}
+
+// --------------------------------------------------------------------- run
+/// Entry point for `dc mcp` (special-cased in main() next to serve/stop).
+pub fn run(argv: Vec<String>) {
+    // argv[0] is "mcp"; parse_args applies the usual precedence
+    // (--flag > env > dc.toml > built-in default) for --listen / --config / auto_spawn.
+    let a = crate::parse_args(argv);
+    if a.token.is_some() {
+        eprintln!("dc mcp: --token is ignored on the MCP surface — the daemon holds the token");
+    }
+    let cfg = Config::load(a.config_path.as_deref());
+    match mcp_enabled(&cfg.mcp) {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("dc: [mcp] enabled = false — the MCP server is disabled by config");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+    serve_stdio(a.listen, a.auto_spawn);
+}
+
+#[tokio::main]
+async fn serve_stdio(port: u16, auto_spawn: bool) {
+    let server = McpServer {
+        port,
+        auto_spawn,
+        tools: tool_registry(),
+    };
+    match server.serve(rmcp::transport::stdio()).await {
+        Ok(running) => {
+            if let Err(e) = running.waiting().await {
+                eprintln!("dc mcp: server task failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("dc mcp: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+// ------------------------------------------------------------------- tests
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(name: &str, args: Value) -> Result<Vec<String>, String> {
+        let def = tool_registry()
+            .into_iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("no tool {name}"));
+        (def.to_argv)(&args)
+    }
+
+    fn valid_args(name: &str) -> Value {
+        match name {
+            "discord_me" => json!({}),
+            "discord_dms" => json!({}),
+            "discord_channels" => json!({"guild": "123"}),
+            "discord_read" => json!({"channel": "me"}),
+            "discord_find" => json!({"channel": "c", "needle": "hi"}),
+            "discord_poll" => json!({"channel": "c", "since": "42"}),
+            "discord_send" => json!({"channel": "c", "text": "yo"}),
+            "discord_reply" => json!({"channel": "c", "message_id": "123", "text": "yo"}),
+            "discord_del" => json!({"channel": "c", "message_id": "123"}),
+            "discord_typing" => json!({"channel": "c"}),
+            other => panic!("no fixture for {other}"),
+        }
+    }
+
+    #[test]
+    fn registry_is_exactly_the_v0_surface() {
+        let reg = tool_registry();
+        let names: Vec<&str> = reg.iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "discord_me",
+                "discord_dms",
+                "discord_channels",
+                "discord_read",
+                "discord_find",
+                "discord_poll",
+                "discord_send",
+                "discord_reply",
+                "discord_del",
+                "discord_typing",
+            ]
+        );
+        let mut uniq = names.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "tool names must be unique");
+    }
+
+    #[test]
+    fn internal_commands_are_never_exposed() {
+        const EXCLUDED: [&str; 4] = ["serve", "stop", "watch", "attach"];
+        for def in tool_registry() {
+            assert!(
+                !EXCLUDED.contains(&def.name),
+                "{} must never be a tool",
+                def.name
+            );
+            let argv = (def.to_argv)(&valid_args(def.name)).unwrap();
+            assert!(
+                !EXCLUDED.contains(&argv[0].as_str()),
+                "{} maps to excluded command {}",
+                def.name,
+                argv[0]
+            );
+            assert!(
+                !argv.iter().any(|a| a == "--token"),
+                "{} must never produce a token flag",
+                def.name
+            );
+        }
+    }
+
+    #[test]
+    fn maps_me() {
+        assert_eq!(map("discord_me", json!({})).unwrap(), vec!["me", "--json"]);
+        assert_eq!(map("discord_me", json!({"json": false})).unwrap(), vec!["me"]);
+    }
+
+    #[test]
+    fn maps_dms() {
+        assert_eq!(map("discord_dms", json!({})).unwrap(), vec!["dms", "--json"]);
+        assert_eq!(
+            map("discord_dms", json!({"limit": 5})).unwrap(),
+            vec!["dms", "-n", "5", "--json"]
+        );
+    }
+
+    #[test]
+    fn maps_channels() {
+        assert_eq!(
+            map("discord_channels", json!({"guild": "123"})).unwrap(),
+            vec!["channels", "123"]
+        );
+        assert_eq!(
+            map("discord_channels", json!({"guild": "123", "needle": "night"})).unwrap(),
+            vec!["channels", "123", "night"]
+        );
+    }
+
+    #[test]
+    fn maps_read() {
+        assert_eq!(
+            map("discord_read", json!({"channel": "me"})).unwrap(),
+            vec!["read", "me", "--json"]
+        );
+        assert_eq!(
+            map(
+                "discord_read",
+                json!({"channel": "c", "limit": 50, "fresh": true, "before": "999", "json": false})
+            )
+            .unwrap(),
+            vec!["read", "c", "-n", "50", "--fresh", "--before", "999"]
+        );
+    }
+
+    #[test]
+    fn maps_find() {
+        assert_eq!(
+            map("discord_find", json!({"channel": "c", "needle": "hi"})).unwrap(),
+            vec!["find", "c", "hi", "--json"]
+        );
+    }
+
+    #[test]
+    fn maps_poll() {
+        assert_eq!(
+            map("discord_poll", json!({"channel": "c", "since": "42"})).unwrap(),
+            vec!["poll", "c", "--since", "42", "--json"]
+        );
+    }
+
+    #[test]
+    fn maps_send_and_reply_with_dry_run_default_true() {
+        // default: dry_run is ON
+        assert_eq!(
+            map("discord_send", json!({"channel": "c", "text": "yo"})).unwrap(),
+            vec!["send", "c", "yo", "--dry-run", "--json"]
+        );
+        assert_eq!(
+            map("discord_reply", json!({"channel": "c", "message_id": "123", "text": "yo"})).unwrap(),
+            vec!["reply", "c", "123", "yo", "--dry-run", "--json"]
+        );
+        // explicit dry_run=false is the only way a write leaves the host
+        let argv = map("discord_send", json!({"channel": "c", "text": "yo", "dry_run": false})).unwrap();
+        assert_eq!(argv, vec!["send", "c", "yo", "--json"]);
+        assert!(!argv.iter().any(|a| a == "--dry-run"));
+        // explicit dry_run=true and typing
+        let argv = map(
+            "discord_reply",
+            json!({"channel": "c", "message_id": "123", "text": "yo", "dry_run": true, "typing": true}),
+        )
+        .unwrap();
+        assert_eq!(argv, vec!["reply", "c", "123", "yo", "--dry-run", "--type", "--json"]);
+    }
+
+    #[test]
+    fn maps_del_and_typing() {
+        assert_eq!(
+            map("discord_del", json!({"channel": "c", "message_id": "123"})).unwrap(),
+            vec!["del", "c", "123", "--json"]
+        );
+        assert_eq!(
+            map("discord_typing", json!({"channel": "c"})).unwrap(),
+            vec!["typing", "c"]
+        );
+    }
+
+    #[test]
+    fn validation_errors() {
+        // non-object arguments
+        assert!(map("discord_me", json!([1, 2])).is_err());
+        // missing required field
+        assert!(map("discord_read", json!({})).is_err());
+        assert!(map("discord_send", json!({"channel": "c"})).is_err());
+        // wrong type
+        assert!(map("discord_read", json!({"channel": 5})).is_err());
+        assert!(map("discord_send", json!({"channel": "c", "text": "x", "dry_run": "yes"})).is_err());
+        // unknown field
+        assert!(map("discord_read", json!({"channel": "c", "bogus": 1})).is_err());
+        // out-of-range / wrong-shape numbers
+        assert!(map("discord_read", json!({"channel": "c", "limit": 0})).is_err());
+        assert!(map("discord_read", json!({"channel": "c", "limit": 101})).is_err());
+        assert!(map("discord_read", json!({"channel": "c", "limit": "10"})).is_err());
+        // ids must be numeric snowflakes
+        assert!(map("discord_poll", json!({"channel": "c", "since": "abc"})).is_err());
+        assert!(map("discord_del", json!({"channel": "c", "message_id": "x"})).is_err());
+        assert!(map("discord_read", json!({"channel": "c", "before": "nope"})).is_err());
+    }
+
+    #[test]
+    fn mcp_enabled_gate() {
+        fn mcp_table(text: &str) -> toml::Value {
+            toml::from_str::<toml::Value>(text)
+                .unwrap()
+                .get("mcp")
+                .unwrap()
+                .clone()
+        }
+        assert_eq!(mcp_enabled(&toml::Value::Table(Default::default())), Ok(true));
+        assert_eq!(mcp_enabled(&mcp_table("[mcp]\nenabled = false")), Ok(false));
+        assert_eq!(mcp_enabled(&mcp_table("[mcp]\nenabled = true")), Ok(true));
+        assert!(mcp_enabled(&mcp_table("[mcp]\nenabled = \"no\"")).is_err());
+        // non-table [mcp] falls back to the default rather than crashing
+        assert_eq!(mcp_enabled(&toml::Value::String("x".into())), Ok(true));
+    }
+
+    #[test]
+    fn annotations_match_the_hints() {
+        let reg = tool_registry();
+        let read = reg.iter().find(|t| t.name == "discord_read").unwrap();
+        let rt = to_rmcp_tool(read);
+        let ann = rt.annotations.unwrap();
+        assert_eq!(ann.read_only_hint, Some(true));
+        assert_eq!(ann.destructive_hint, Some(false));
+
+        let del = reg.iter().find(|t| t.name == "discord_del").unwrap();
+        let ann = to_rmcp_tool(del).annotations.unwrap();
+        assert_eq!(ann.read_only_hint, Some(false));
+        assert_eq!(ann.destructive_hint, Some(true));
+
+        let send = reg.iter().find(|t| t.name == "discord_send").unwrap();
+        let ann = to_rmcp_tool(send).annotations.unwrap();
+        assert_eq!(ann.read_only_hint, Some(false));
+        assert_eq!(ann.destructive_hint, Some(false));
+
+        // every tool advertises a schema and a description
+        for def in &reg {
+            let rt = to_rmcp_tool(def);
+            assert!(rt.input_schema.get("type").and_then(Value::as_str) == Some("object"));
+            assert!(rt.description.is_some());
+        }
+    }
+}
