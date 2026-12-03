@@ -29,16 +29,16 @@ daemon; that is accepted, not worked around.
 | `discord_accounts` | `dc accounts` | admin, read-only (ids/notes/identity, never tokens) |
 | `discord_profile_show` | `dc profile show` | customisation, read-only |
 | `discord_profile_set_display_name` / `_pronouns` / `_about` / `_colors` | `dc profile set ...` | customisation, writes dry-run by default |
-| `discord_profile_set_avatar` / `_banner` | `dc profile set avatar\|banner <https-url>` | customisation, writes dry-run by default, **https URLs only** |
+| `discord_profile_set_avatar` / `_banner` | `dc profile set avatar\|banner <path\|https-url>` | customisation, writes dry-run by default, **local paths and https URLs** |
 | `discord_profile_status` / `discord_profile_status_clear` | `dc profile status ...` | customisation, writes dry-run by default |
 
-`serve`, `stop`, `watch` internals and `attach` are never exposed — local file paths
-stay off the MCP surface (the image tools accept `https://` URLs only; local paths and
-`http://` are CLI-only). Read tools default to `"json": true` output and carry
-`readOnlyHint`; `discord_del` carries `destructiveHint`, so hosts can pre-authorize
-reads and gate writes. Every tool takes an optional `"account": "<id>"` input routed
-via the daemon's v2 envelope (see accounts.md). `tools/list` is offset-cursor
-paginated (page size 50, opaque cursor).
+`serve`, `stop`, `watch` internals and `attach` are never exposed. The image tools take
+a local path or an `https://` URL on the MCP surface too; plain `http://` is refused by
+`read_source`, and either form is capped at 25 MB. Read tools default to `"json": true`
+output and carry `readOnlyHint`; `discord_del` carries `destructiveHint`, so hosts can
+pre-authorize reads and gate writes. Every tool takes an optional `"account": "<id>"`
+input routed via the daemon's v2 envelope (see accounts.md). `tools/list` is
+offset-cursor paginated (page size 50, opaque cursor).
 
 ## The `[mcp]` policy matrix
 
@@ -96,7 +96,7 @@ Write-side tools (send/reply and all profile writes) default to dry-run ON.
   `discord_send {"text": "--account=work"}` cannot smuggle a flag into the daemon argv.
 - Unknown fields on `discord_profile_*` tools are rejected; a non-boolean `dry_run`
   is a tool error instead of a silent default.
-- The image tools take `https://` URLs only — no local file path is ever exposed to
-  an MCP host.
+- The image tools take a local path or an `https://` URL; `read_source` refuses plain
+  `http://` with `refusing plain-http URL` and refuses anything over 25 MB.
 - The daemon strips `--token` / `--account` from envelope argv; routing uses only the
   envelope `account` field, tokens only the envelope `token` field.

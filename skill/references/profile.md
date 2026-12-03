@@ -36,5 +36,5 @@ dc profile status clear                           custom_status: null
   after `dc profile` (the global parser forwards unknown dash-flags into the positional
   args, so they work end-to-end).
 - MCP: `profile::mcp_tool_defs()` in `src/profile.rs` exposes the 9
-  `discord_profile_*` tools; on the MCP surface the image tools accept `https://` URLs
-  only (see mcp.md).
+  `discord_profile_*` tools; on the MCP surface the image tools take a local path or an
+  `https://` URL, the same as the CLI (see mcp.md).
