@@ -104,7 +104,8 @@ jobs:
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
-          curl -sf -X PUT \
+          curl -sS --fail-with-body -X PUT \
+            -w '\nhttp %{http_code}\n' \
             -H "PRIVATE-TOKEN: $GITLAB_BUCKET_TOKEN" \
             -H "Content-Type: application/octet-stream" \
             --data-binary @dist/dc-windows-x86_64.exe \
@@ -114,7 +115,8 @@ jobs:
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
-          curl -sf -X POST \
+          curl -sS --fail-with-body -X POST \
+            -w '\nhttp %{http_code}\n' \
             -H "PRIVATE-TOKEN: $GITLAB_BUCKET_TOKEN" \
             -H "Content-Type: application/json" \
             -d "{\"branch\":\"main\",\"commit_message\":\"dc ${ver}\",\"actions\":[{\"action\":\"update\",\"file_path\":\"version.txt\",\"content\":\"${ver}\\n\"}]}" \
