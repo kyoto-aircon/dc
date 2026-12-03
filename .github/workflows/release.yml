@@ -77,3 +77,39 @@ jobs:
           name: ${{ github.ref_name }}
           generate_release_notes: true
           files: dist/*
+
+  # The dc repo is private, so release-asset URLs 404 for Scoop's unauthenticated
+  # downloader. Mirror the Windows exe into the public GitLab scoop-bucket's
+  # package registry and bump version.txt there, so `scoop update` picks up new
+  # versions. No-op until the GITLAB_SCOOP_TOKEN secret (a GitLab PAT with
+  # api scope on npid-ultimate/scoop-bucket) is added to this repo.
+  mirror-to-scoop:
+    needs: build
+    if: ${{ secrets.GITLAB_SCOOP_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    env:
+      SCOOP_PROJECT: 89800088 # npid-ultimate/scoop-bucket
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dc-windows-x86_64.exe
+          path: dist
+      - name: upload exe to the bucket package registry
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          curl -sf -X PUT \
+            -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_SCOOP_TOKEN }}" \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary @dist/dc-windows-x86_64.exe \
+            "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/packages/generic/dc/${ver}/dc.exe"
+      - name: bump version.txt in the bucket repo
+        shell: bash
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          curl -sf -X POST \
+            -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_SCOOP_TOKEN }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"branch\":\"main\",\"commit_message\":\"dc ${ver}\",\"actions\":[{\"action\":\"update\",\"file_path\":\"version.txt\",\"content\":\"${ver}\\n\"}]}" \
+            "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/repository/commits"
