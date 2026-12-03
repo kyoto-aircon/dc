@@ -503,6 +503,44 @@ fn collect_headers(r: &ureq::Response) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Discord answers a challenged user-account write with an hCaptcha payload. Report
+/// that as a blocked state with a next step, not a truncated JSON fragment.
+fn captcha_blocked(code: u16, method: &str, path: &str, body: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    // only a JSON object can carry a challenge; never guess from a raw substring
+    v.as_object()?;
+    let non_empty_str = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+    };
+    let keyed = v
+        .get("captcha_key")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    // a validation error nests the same marker under `errors`; an empty member is
+    // still not a challenge
+    let nested = v
+        .get("errors")
+        .and_then(Value::as_object)
+        .and_then(|e| e.get("captcha_key"))
+        .map(|c| match c {
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !(keyed || nested || non_empty_str("captcha_sitekey") || non_empty_str("captcha_service")) {
+        return None;
+    }
+    // the sitekey, session id and raw body stay out of the message on purpose
+    Some(format!(
+        "captcha required ({code} on {method} {path}) — Discord is challenging this write with a captcha; complete it once in the official client, then retry"
+    ))
+}
+
 fn api(
     agent: &ureq::Agent,
     lim: &parity::Limiter,
@@ -577,6 +615,12 @@ fn api_core(
                     RetryAction::Fail => {
                         if code == 429 {
                             return Err("rate limited — gave up".into());
+                        }
+                        // a challenge body is unambiguous, so it wins over the auth
+                        // branch: "token invalid or expired" is the most misleading
+                        // possible answer to a captcha
+                        if let Some(msg) = captcha_blocked(code, method, path, &text) {
+                            return Err(msg);
                         }
                         if code == 401 || code == 403 {
                             return Err(format!(
@@ -2467,5 +2511,109 @@ mod tests {
         assert_eq!(v["method"], "POST");
         assert_eq!(v["route"], "/channels/123456789012345678/typing");
         assert_eq!(v["channel"], "123456789012345678");
+    }
+
+    // --- fix: hCaptcha challenges reported as blocked, not a truncated JSON blob ---
+
+    #[test]
+    fn captcha_challenge_is_a_blocked_state_with_a_next_step() {
+        let body = json!({
+            "captcha_key": ["You need to update your app to perform this action."],
+            "captcha_sitekey": "a9b5fb07-4f28-4a3e-9f21-1e0d4c6a77aa",
+            "captcha_service": "hcaptcha",
+            "captcha_session_id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+        })
+        .to_string();
+        let msg = captcha_blocked(400, "PATCH", "/users/@me", &body).expect("challenge must be reported");
+        assert!(msg.starts_with("captcha required"), "unstable marker: {msg}");
+        assert!(msg.contains("official client"), "no next step: {msg}");
+        // nothing from the payload itself may ride along
+        assert!(!msg.contains("a9b5fb07"), "sitekey leaked: {msg}");
+        assert!(!msg.contains("captcha_session_id") && !msg.contains("0f1e2d3c"));
+        assert!(!msg.contains("captcha_key") && !msg.contains("app to perform this action"));
+    }
+
+    #[test]
+    fn ordinary_json_error_is_not_a_captcha_challenge() {
+        let body = json!({"message": "Invalid Form Body", "code": 50035}).to_string();
+        assert_eq!(captcha_blocked(400, "PATCH", "/users/@me", &body), None);
+    }
+
+    #[test]
+    fn non_json_and_empty_bodies_are_not_captcha_challenges() {
+        let html = "<html>bad gateway</html>";
+        assert_eq!(captcha_blocked(502, "GET", "/users/@me", html), None);
+        assert_eq!(captcha_blocked(400, "PATCH", "/users/@me", ""), None);
+        // the keys named in a plain-text body are not evidence of a challenge
+        assert_eq!(captcha_blocked(400, "PATCH", "/users/@me", "captcha_key: []"), None);
+    }
+
+    #[test]
+    fn empty_captcha_key_array_is_not_a_challenge() {
+        let body = json!({"captcha_key": [], "captcha_sitekey": ""}).to_string();
+        assert_eq!(captcha_blocked(400, "PATCH", "/users/@me", &body), None);
+    }
+
+    #[test]
+    fn captcha_service_alone_marks_the_write_blocked() {
+        let body = json!({"captcha_service": "hcaptcha"}).to_string();
+        let msg = captcha_blocked(400, "PATCH", "/users/@me", &body).expect("service alone is a challenge");
+        assert!(msg.starts_with("captcha required"));
+        assert!(msg.contains("400 on PATCH /users/@me"), "no route: {msg}");
+    }
+
+    #[test]
+    fn captcha_403_is_a_blocked_state_not_an_auth_failure() {
+        // a 403 challenge is a blocked state, not "token invalid or expired"
+        let body = json!({
+            "captcha_key": ["You need to update your app to perform this action."],
+            "captcha_sitekey": "a9b5fb07-4f28-4a3e-9f21-1e0d4c6a77aa",
+            "captcha_service": "hcaptcha"
+        })
+        .to_string();
+        let msg = captcha_blocked(403, "PATCH", "/users/@me", &body).expect("403 challenge must be a blocked state");
+        assert!(msg.starts_with("captcha required"));
+        assert!(msg.contains("403 on PATCH /users/@me"), "no route: {msg}");
+        assert!(!msg.contains(AUTH_REJECTED), "reported as an auth failure: {msg}");
+    }
+
+    #[test]
+    fn nested_captcha_key_marks_the_write_blocked() {
+        // validation errors carry the marker one level down: {"errors":{"captcha_key":...}}
+        let body = json!({
+            "code": 50035,
+            "message": "Invalid Form Body",
+            "errors": {
+                "captcha_key": {
+                    "_errors": [{"code": "CAPTCHA_REQUIRED", "message": "This action requires a captcha."}],
+                    "message": "This action requires a captcha."
+                }
+            }
+        })
+        .to_string();
+        let msg = captcha_blocked(400, "PATCH", "/users/@me", &body).expect("nested challenge must be reported");
+        assert!(msg.starts_with("captcha required"));
+        assert!(!msg.contains("CAPTCHA_REQUIRED") && !msg.contains("Invalid Form Body"));
+        // an empty nested member is still not a challenge
+        assert_eq!(
+            captcha_blocked(400, "PATCH", "/users/@me", "{\"errors\":{\"captcha_key\":{}}}"),
+            None
+        );
+    }
+
+    #[test]
+    fn captcha_message_survives_the_daemon_envelope() {
+        // mcp.rs hands the daemon's {"ok":false,"err":...} straight to
+        // CallToolResult::error: nothing between the daemon and the tool result
+        // truncates, so even a message past the old 200-char cut arrives whole
+        let path = format!("/guilds/{}/members/{}", "1".repeat(40), "2".repeat(40));
+        let body = json!({"captcha_key": ["challenge"], "captcha_service": "hcaptcha"}).to_string();
+        let msg = captcha_blocked(400, "PATCH", &path, &body).unwrap();
+        assert!(msg.chars().count() > 200, "case must outrun the 200-char cut");
+        let reply = json!({"ok": false, "err": msg}).to_string();
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        let forwarded = v.get("err").and_then(Value::as_str).unwrap();
+        assert_eq!(forwarded, msg, "the error envelope must not shorten the message");
+        assert!(forwarded.starts_with("captcha required") && forwarded.ends_with("then retry"));
     }
 }
