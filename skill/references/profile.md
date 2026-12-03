@@ -19,7 +19,15 @@ dc profile status clear                           custom_status: null
 - Endpoint mapping (API v9): display name and avatar are user-object fields
   (`PATCH /users/@me`); pronouns, about (bio), banner and accent colour are profile
   fields (`PATCH /users/@me/profile`); theme and custom status are user settings
-  (`PATCH /users/@me/settings`). `show` reads the three corresponding GETs.
+  (`PATCH /users/@me/settings`). `show` reads `GET /users/@me`, the matching profile
+  and settings GETs, and the id-scoped profile GET described next.
+- Pronouns are read from `GET /users/{id}/profile` (the id comes from `/users/@me`),
+  falling back to `/users/@me/profile` and then the user object; bio prefers
+  `/users/@me/profile` and falls back the same way. All reads are best-effort.
+- A write whose returned object carries the field we sent with a different value is
+  reported as `warn ... unchanged after write (sent ..., read back ...)`, or with
+  `"verified": false` on the `--json` object. The HTTP call did succeed, so the exit
+  stays 0; a field the response omits is not flagged.
 - `--dry-run` on any write prints one JSON line per request — `dry_run`, `method`,
   `route`, an `Authorization: <redacted>` header, and the payload with data URIs shrunk
   to a character count — and sends nothing. Dry-run first on anything new.

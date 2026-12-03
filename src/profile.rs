@@ -13,6 +13,8 @@
 //                               banner, theme_colors }, ... }
 //   PATCH /users/@me/profile    { bio?, pronouns?, accent_color?, banner? } —
 //                               bio/pronouns/accent/banner live on the profile
+//   GET   /users/{id}/profile   same shape, id from /users/@me; the official
+//                               client reads pronouns here first
 //   GET   /users/@me/settings   { theme, custom_status, ... }
 //   PATCH /users/@me/settings   { theme?, custom_status? } — custom status is a
 //                               user setting, not a profile field
@@ -444,6 +446,38 @@ fn text_request(f: &TextField, text: &str) -> (&'static str, &'static str, Value
     }
 }
 
+/// Discord accepted a profile write: compare the field we set against the object it
+/// returned. A key the response omits is not a mismatch — the route may not echo it.
+///
+/// Only a single-key string payload is checked (`custom_status: null` and the
+/// numeric accent colour are not), and an image write is skipped outright: it
+/// sends a base64 data URI that no route echoes back.
+fn applied_mismatch(payload: &Value, resp: &Value) -> Option<(String, String, String)> {
+    let obj = payload.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let (key, wanted) = obj.iter().next()?;
+    let wanted = wanted.as_str()?;
+    if wanted.starts_with("data:") {
+        return None;
+    }
+    // top level, else the profile object; any other nesting is no claim at all
+    let got = resp
+        .get(key)
+        .or_else(|| resp.get("user_profile").and_then(|p| p.get(key)))
+        .and_then(Value::as_str)?;
+    if got == wanted {
+        return None;
+    }
+    Some((key.clone(), wanted.to_string(), got.to_string()))
+}
+
+/// The one warning line text a contradicted write prints (text and json share it).
+fn unchanged_warning(key: &str, wanted: &str, got: &str) -> String {
+    format!("{key} unchanged after write (sent {wanted:?}, read back {got:?})")
+}
+
 /// Send the queued writes, or — under --dry-run — print exactly what would be
 /// sent and stop. `note` is extra human output appended after live writes
 /// (e.g. the re-encoded image dimensions).
@@ -464,14 +498,29 @@ fn write(
         if i > 0 {
             std::thread::sleep(WRITE_GAP);
         }
-        ctx.call(m, r, Some(p.clone()))?;
+        let resp = ctx.call(m, r, Some(p.clone()))?;
+        // the route did answer; a contradicted payload is a warning, not an error
+        let mismatch = applied_mismatch(p, &resp);
         if a.json {
-            out.push(
-                json!({"ok": true, "method": m, "route": r, "payload": sanitize_payload(p)})
-                    .to_string(),
-            );
+            let mut obj = json!({
+                "ok": true,
+                "method": m,
+                "route": r,
+                "payload": sanitize_payload(p),
+            });
+            if let Some((key, wanted, got)) = &mismatch {
+                obj["verified"] = json!(false);
+                obj["warn"] = json!(unchanged_warning(key, wanted, got));
+            }
+            out.push(obj.to_string());
         } else {
-            out.push(format!("ok {m} {r}"));
+            match &mismatch {
+                Some((key, wanted, got)) => out.push(format!(
+                    "warn {m} {r}: {}",
+                    unchanged_warning(key, wanted, got)
+                )),
+                None => out.push(format!("ok {m} {r}")),
+            }
         }
     }
     if let Some(n) = note {
@@ -480,32 +529,60 @@ fn write(
     Ok(out.join("\n"))
 }
 
-fn show(ctx: &mut Ctx, as_json: bool) -> Result<String, String> {
-    let me = ctx.call("GET", "/users/@me", None)?;
-    // profile/settings are best-effort reads: tolerate a missing section
-    let prof = ctx.call("GET", "/users/@me/profile", None).unwrap_or(Value::Null);
-    let settings = ctx.call("GET", "/users/@me/settings", None).unwrap_or(Value::Null);
+/// Pronouns: the id-scoped profile first (the route the official client reads,
+/// and the only one that carries them for some accounts), then
+/// /users/@me/profile, then the user object. Only strings count as a hit, so a
+/// null in a higher-precedence object does not blank the field.
+fn pick_pronouns(id_scoped: &Value, at_me: &Value, me: &Value) -> String {
+    let scoped = id_scoped
+        .get("user_profile")
+        .and_then(|p| p.get("pronouns"))
+        .and_then(Value::as_str);
+    let on_me = at_me
+        .get("user_profile")
+        .and_then(|p| p.get("pronouns"))
+        .and_then(Value::as_str);
+    scoped
+        .or(on_me)
+        .or_else(|| me.get("pronouns").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Bio keeps /users/@me/profile first (unchanged), then the id-scoped profile,
+/// then the user object.
+fn pick_bio(at_me: &Value, id_scoped: &Value, me: &Value) -> String {
+    let on_me = at_me
+        .get("user_profile")
+        .and_then(|p| p.get("bio"))
+        .and_then(Value::as_str);
+    let scoped = id_scoped
+        .get("user_profile")
+        .and_then(|p| p.get("bio"))
+        .and_then(Value::as_str);
+    on_me
+        .or(scoped)
+        .or_else(|| me.get("bio").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Everything `show()` does once the reads are done: pull the fields out of the
+/// four GET bodies and render text or json. Pure, so the read path is testable
+/// without a network — handing it the id-scoped and @me profiles in the wrong
+/// order changes the pronouns it prints.
+fn render(me: &Value, prof: &Value, id_prof: &Value, settings: &Value, as_json: bool) -> String {
+    let id = me.get("id").and_then(Value::as_str).unwrap_or("");
     let up = prof.get("user_profile").cloned().unwrap_or(Value::Null);
 
-    let id = me.get("id").and_then(Value::as_str).unwrap_or("");
     let username = me.get("username").and_then(Value::as_str).unwrap_or("?");
     let display = me
         .get("global_name")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let pronouns = up
-        .get("pronouns")
-        .or_else(|| me.get("pronouns"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let bio = up
-        .get("bio")
-        .or_else(|| me.get("bio"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let pronouns = pick_pronouns(id_prof, prof, me);
+    let bio = pick_bio(prof, id_prof, me);
     let accent = me
         .get("accent_color")
         .or_else(|| up.get("accent_color"))
@@ -528,7 +605,7 @@ fn show(ctx: &mut Ctx, as_json: bool) -> Result<String, String> {
     let cs = settings.get("custom_status").cloned().unwrap_or(Value::Null);
 
     if as_json {
-        return Ok(json!({
+        return json!({
             "display_name": display,
             "username": username,
             "pronouns": pronouns,
@@ -539,7 +616,7 @@ fn show(ctx: &mut Ctx, as_json: bool) -> Result<String, String> {
             "theme": theme,
             "custom_status": cs,
         })
-        .to_string());
+        .to_string();
     }
     let status_line = match &cs {
         Value::Null => "(none)".to_string(),
@@ -557,7 +634,7 @@ fn show(ctx: &mut Ctx, as_json: bool) -> Result<String, String> {
             s.trim().to_string()
         }
     };
-    Ok([
+    [
         format!("display-name: {display}"),
         format!("username: @{username}"),
         format!("pronouns: {pronouns}"),
@@ -568,7 +645,24 @@ fn show(ctx: &mut Ctx, as_json: bool) -> Result<String, String> {
         format!("theme: {theme}"),
         format!("custom-status: {status_line}"),
     ]
-    .join("\n"))
+    .join("\n")
+}
+
+fn show(ctx: &mut Ctx, as_json: bool) -> Result<String, String> {
+    let me = ctx.call("GET", "/users/@me", None)?;
+    // profile/settings are best-effort reads: tolerate a missing section
+    let prof = ctx.call("GET", "/users/@me/profile", None).unwrap_or(Value::Null);
+    let settings = ctx.call("GET", "/users/@me/settings", None).unwrap_or(Value::Null);
+    // the id-scoped profile is best-effort too; without an id there is no route
+    // to call (never request /users//profile)
+    let id = me.get("id").and_then(Value::as_str).unwrap_or("");
+    let id_prof = if id.is_empty() {
+        Value::Null
+    } else {
+        ctx.call("GET", &format!("/users/{id}/profile"), None)
+            .unwrap_or(Value::Null)
+    };
+    Ok(render(&me, &prof, &id_prof, &settings, as_json))
 }
 
 // ------------------------------------------------------------------- entry
@@ -1257,5 +1351,254 @@ mod tests {
         let p = image_dry_run_payload("avatar", "https://x/a.png");
         let s = p["avatar"].as_str().unwrap();
         assert!(s.contains("https://x/a.png") && s.contains("not fetched"), "{s}");
+    }
+
+    // ---- fix: a write the route contradicted is reported, not swallowed
+
+    #[test]
+    fn applied_mismatch_reports_a_contradicted_write() {
+        let payload = json!({"global_name": "wanted"});
+        let resp = json!({"global_name": "other"});
+        assert_eq!(
+            applied_mismatch(&payload, &resp),
+            Some(("global_name".to_string(), "wanted".to_string(), "other".to_string()))
+        );
+    }
+
+    #[test]
+    fn applied_mismatch_reads_the_nested_user_profile() {
+        // /users/@me/profile answers { user_profile: { ... } }
+        let payload = json!({"pronouns": "they/them"});
+        let resp = json!({"user_profile": {"pronouns": ""}});
+        assert_eq!(
+            applied_mismatch(&payload, &resp),
+            Some(("pronouns".to_string(), "they/them".to_string(), "".to_string()))
+        );
+    }
+
+    #[test]
+    fn applied_mismatch_ignores_an_absent_key() {
+        // the route need not echo the field: silence is not a contradiction
+        let payload = json!({"pronouns": "she/her"});
+        assert_eq!(applied_mismatch(&payload, &json!({"bio": "hi"})), None);
+        assert_eq!(applied_mismatch(&payload, &Value::Null), None);
+    }
+
+    #[test]
+    fn applied_mismatch_ignores_a_match() {
+        let payload = json!({"pronouns": "she/her"});
+        assert_eq!(
+            applied_mismatch(&payload, &json!({"pronouns": "she/her"})),
+            None
+        );
+        assert_eq!(
+            applied_mismatch(&payload, &json!({"user_profile": {"pronouns": "she/her"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn applied_mismatch_skips_image_data_uris() {
+        // an image write sends base64 the route never echoes back
+        let payload = json!({"avatar": data_uri("image/png", b"foo")});
+        assert_eq!(applied_mismatch(&payload, &json!({"avatar": "abc123"})), None);
+    }
+
+    #[test]
+    fn applied_mismatch_needs_one_string_field() {
+        // custom_status: null (status clear) and the numeric accent are not text
+        assert_eq!(
+            applied_mismatch(&json!({"custom_status": Value::Null}), &json!({"custom_status": "x"})),
+            None
+        );
+        assert_eq!(
+            applied_mismatch(&json!({"accent_color": 0xff8800}), &json!({"accent_color": 0})),
+            None
+        );
+        assert_eq!(applied_mismatch(&json!({"a": "x", "b": "y"}), &json!({"a": "z"})), None);
+    }
+
+    // ---- fix: pronouns come from the id-scoped profile first
+
+    #[test]
+    fn pronouns_prefer_the_id_scoped_profile() {
+        let idp = json!({"user_profile": {"pronouns": "she/her"}});
+        let at_me = json!({"user_profile": {"pronouns": "they/them"}});
+        let me = json!({"pronouns": "he/him"});
+        assert_eq!(pick_pronouns(&idp, &at_me, &me), "she/her");
+        assert_eq!(pick_pronouns(&Value::Null, &at_me, &me), "they/them");
+        assert_eq!(pick_pronouns(&Value::Null, &Value::Null, &me), "he/him");
+        assert_eq!(pick_pronouns(&Value::Null, &Value::Null, &Value::Null), "");
+        // a null higher up does not blank a real value lower down
+        assert_eq!(
+            pick_pronouns(&json!({"user_profile": {"pronouns": Value::Null}}), &at_me, &me),
+            "they/them"
+        );
+        // strict precedence: an empty string up top is a value, not a miss
+        assert_eq!(
+            pick_pronouns(&json!({"user_profile": {"pronouns": ""}}), &at_me, &me),
+            ""
+        );
+    }
+
+    #[test]
+    fn bio_keeps_the_at_me_profile_first() {
+        let at_me = json!({"user_profile": {"bio": "hello"}});
+        let idp = json!({"user_profile": {"bio": "scoped"}});
+        let me = json!({"bio": "user object"});
+        assert_eq!(pick_bio(&at_me, &idp, &me), "hello");
+        assert_eq!(pick_bio(&Value::Null, &idp, &me), "scoped");
+        assert_eq!(pick_bio(&Value::Null, &Value::Null, &me), "user object");
+        assert_eq!(pick_bio(&Value::Null, &Value::Null, &Value::Null), "");
+    }
+
+    // ---- fix round: the read path end to end, through render()
+
+    /// The three objects a render test needs with no profile fields set:
+    /// (me, /users/@me/profile, /users/@me/settings).
+    fn empty_bodies() -> (Value, Value, Value) {
+        (json!({"id": "42", "username": "kai"}), json!({}), json!({}))
+    }
+
+    fn render_json(me: &Value, prof: &Value, id_prof: &Value, settings: &Value) -> Value {
+        serde_json::from_str(&render(me, prof, id_prof, settings, true)).unwrap()
+    }
+
+    fn pronouns_line(text: &str) -> String {
+        text.lines()
+            .find(|l| l.starts_with("pronouns: "))
+            .unwrap_or("<no pronouns line>")
+            .to_string()
+    }
+
+    #[test]
+    fn render_reads_pronouns_from_the_id_scoped_profile() {
+        let (me, prof, settings) = empty_bodies();
+        let id_prof = json!({"user_profile": {"pronouns": "they/them"}});
+        let text = render(&me, &prof, &id_prof, &settings, false);
+        assert_eq!(pronouns_line(&text), "pronouns: they/them", "{text}");
+        assert_eq!(
+            render_json(&me, &prof, &id_prof, &settings)["pronouns"],
+            "they/them"
+        );
+    }
+
+    #[test]
+    fn render_falls_back_to_the_at_me_profile() {
+        let (me, _, settings) = empty_bodies();
+        let prof = json!({"user_profile": {"pronouns": "they/them"}});
+        let id_prof = json!({"user_profile": {}});
+        let text = render(&me, &prof, &id_prof, &settings, false);
+        assert_eq!(pronouns_line(&text), "pronouns: they/them", "{text}");
+        assert_eq!(
+            render_json(&me, &prof, &id_prof, &settings)["pronouns"],
+            "they/them"
+        );
+        // a profile route that is missing entirely falls back too
+        assert_eq!(
+            render_json(&me, &Value::Null, &Value::Null, &settings)["pronouns"],
+            ""
+        );
+    }
+
+    #[test]
+    fn render_falls_back_to_the_user_object() {
+        let (mut me, prof, settings) = empty_bodies();
+        me["pronouns"] = json!("they/them");
+        let text = render(&me, &prof, &Value::Null, &settings, false);
+        assert_eq!(pronouns_line(&text), "pronouns: they/them", "{text}");
+        assert_eq!(
+            render_json(&me, &prof, &Value::Null, &settings)["pronouns"],
+            "they/them"
+        );
+    }
+
+    #[test]
+    fn render_shows_no_pronouns_when_no_route_carries_them() {
+        let (me, prof, settings) = empty_bodies();
+        let id_prof = json!({"user_profile": {}});
+        let text = render(&me, &prof, &id_prof, &settings, false);
+        assert_eq!(pronouns_line(&text), "pronouns: ", "{text}");
+        assert_eq!(render_json(&me, &prof, &id_prof, &settings)["pronouns"], "");
+    }
+
+    // render takes (me, prof, id_prof) in that order: swap the two profiles and
+    // both assertions below change, which is what pins the wiring
+    #[test]
+    fn render_prefers_the_id_scoped_profile_over_the_at_me_one() {
+        let (me, _, settings) = empty_bodies();
+        let prof = json!({"user_profile": {"pronouns": "on-me/on-me", "bio": "on me bio"}});
+        let id_prof = json!({"user_profile": {"pronouns": "scoped/scoped", "bio": "scoped bio"}});
+        let text = render(&me, &prof, &id_prof, &settings, false);
+        assert_eq!(pronouns_line(&text), "pronouns: scoped/scoped", "{text}");
+        // bio keeps the @me profile first, as before
+        assert!(text.lines().any(|l| l == "about: on me bio"), "{text}");
+    }
+
+    #[test]
+    fn render_full_profile_keeps_both_output_formats() {
+        let me = json!({
+            "id": "42",
+            "username": "kai",
+            "global_name": "Kai",
+            "avatar": "av",
+            "banner": "bn",
+        });
+        let prof = json!({"user_profile": {"bio": "hello", "pronouns": "she/her"}});
+        let id_prof = json!({"user_profile": {"pronouns": "she/her"}});
+        let settings =
+            json!({"theme": "dark", "custom_status": {"text": "hi", "emoji_name": "😀"}});
+
+        let text = render(&me, &prof, &id_prof, &settings, false);
+        assert_eq!(
+            text,
+            [
+                "display-name: Kai",
+                "username: @kai",
+                "pronouns: she/her",
+                "about: hello",
+                "avatar: https://cdn.discordapp.com/avatars/42/av.png?size=256",
+                "banner: https://cdn.discordapp.com/banners/42/bn.png",
+                "accent-color: (none)",
+                "theme: dark",
+                "custom-status: \"hi\" 😀",
+            ]
+            .join("\n")
+        );
+
+        let js = render_json(&me, &prof, &id_prof, &settings);
+        let mut keys: Vec<&str> = js
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "about",
+                "accent_color",
+                "avatar",
+                "banner",
+                "custom_status",
+                "display_name",
+                "pronouns",
+                "theme",
+                "username",
+            ]
+        );
+        assert_eq!(js["display_name"], "Kai");
+        assert_eq!(js["username"], "kai");
+        assert_eq!(js["pronouns"], "she/her");
+        assert_eq!(js["about"], "hello");
+        assert_eq!(
+            js["avatar"],
+            "https://cdn.discordapp.com/avatars/42/av.png?size=256"
+        );
+        assert_eq!(js["banner"], "https://cdn.discordapp.com/banners/42/bn.png");
+        assert_eq!(js["accent_color"], "(none)");
+        assert_eq!(js["theme"], "dark");
+        assert_eq!(js["custom_status"], json!({"text": "hi", "emoji_name": "😀"}));
     }
 }
