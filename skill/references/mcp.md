@@ -97,6 +97,8 @@ Write-side tools (send/reply and all profile writes) default to dry-run ON.
 - Unknown fields on `discord_profile_*` tools are rejected; a non-boolean `dry_run`
   is a tool error instead of a silent default.
 - The image tools take a local path or an `https://` URL; `read_source` refuses plain
-  `http://` with `refusing plain-http URL` and refuses anything over 25 MB.
+  `http://` with `refusing plain-http URL` and refuses anything over 25 MB. A local
+  path must be absolute, since the daemon resolves relative paths against its own
+  working directory.
 - The daemon strips `--token` / `--account` from envelope argv; routing uses only the
   envelope `account` field, tokens only the envelope `token` field.

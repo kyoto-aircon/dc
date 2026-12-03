@@ -27,17 +27,18 @@ dc profile status clear                           custom_status: null
 - A write whose returned object carries the field we sent with a different value is
   reported as `warn ... unchanged after write (sent ..., read back ...)`, or with
   `"verified": false` on the `--json` object. The HTTP call did succeed, so the exit
-  stays 0; a field the response omits is not flagged.
+  stays 0; a field the response omits or echoes empty is not flagged.
 - `--dry-run` on any write prints one JSON line per request — `dry_run`, `method`,
   `route`, an `Authorization: <redacted>` header, and the payload with data URIs shrunk
   to a character count — and sends nothing. Dry-run first on anything new.
-- Images: local path or `https://` URL (plain `http://` is refused), capped at 25 MB
-  with a clean error on excess — no silent truncation. Decoding runs under
-  `image::Limits` (8192 px per side, 64 MiB alloc), so a decompression bomb errors at
-  decode. Longest side is capped (1024 px avatar, 1920 px banner, aspect preserved),
-  re-encoded as PNG, sent as `data:image/png;base64,...`. `--dry-run` on an image
-  write never fetches or decodes — it prints the request with a placeholder payload.
-  Empty text (`set about ""`) clears a text field.
+- Images: local path or `https://` URL (plain `http://` is refused; a local path must be
+  absolute, as the daemon resolves relative paths against its own working directory),
+  capped at 25 MB with a clean error on excess — no silent truncation. Decoding runs
+  under `image::Limits` (8192 px per side, 64 MiB alloc), so a decompression bomb
+  errors at decode. Longest side is capped (1024 px avatar, 1920 px banner, aspect
+  preserved), re-encoded as PNG, sent as `data:image/png;base64,...`. `--dry-run` on an
+  image write never fetches or decodes — it prints the request with a placeholder
+  payload. Empty text (`set about ""`) clears a text field.
 - `--emoji` takes a unicode emoji or a custom `<:name:id>` / `<a:name:id>`; `--expire`
   takes `30m` / `1h` / `1d` (bare number = minutes), checked arithmetic capped at one
   year, and becomes `expires_at` in ISO 8601 UTC. Both flags are parsed from the tokens

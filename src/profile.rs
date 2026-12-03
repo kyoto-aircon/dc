@@ -467,6 +467,11 @@ fn applied_mismatch(payload: &Value, resp: &Value) -> Option<(String, String, St
         .get(key)
         .or_else(|| resp.get("user_profile").and_then(|p| p.get(key)))
         .and_then(Value::as_str)?;
+    // the blind route echoes an empty string even when the write landed (issue #2),
+    // so an empty echo is no claim at all
+    if got.is_empty() {
+        return None;
+    }
     if got == wanted {
         return None;
     }
@@ -871,7 +876,7 @@ pub fn mcp_tool_defs() -> Vec<ToolSpec> {
             description: "Set the avatar from a local path or URL; decoded, resized and sent as a base64 data URI (PATCH /users/@me avatar).",
             input_schema: json!({
                 "type": "object",
-                "properties": {"source": {"type": "string", "description": "Local file path or http(s) URL of the image"}},
+                "properties": {"source": {"type": "string", "description": "Local file path or https:// URL of the image"}},
                 "required": ["source"],
                 "additionalProperties": false,
             }),
@@ -883,7 +888,7 @@ pub fn mcp_tool_defs() -> Vec<ToolSpec> {
             description: "Set the profile banner from a local path or URL; decoded, resized and sent as a base64 data URI (PATCH /users/@me/profile banner).",
             input_schema: json!({
                 "type": "object",
-                "properties": {"source": {"type": "string", "description": "Local file path or http(s) URL of the image"}},
+                "properties": {"source": {"type": "string", "description": "Local file path or https:// URL of the image"}},
                 "required": ["source"],
                 "additionalProperties": false,
             }),
@@ -1369,11 +1374,19 @@ mod tests {
     fn applied_mismatch_reads_the_nested_user_profile() {
         // /users/@me/profile answers { user_profile: { ... } }
         let payload = json!({"pronouns": "they/them"});
-        let resp = json!({"user_profile": {"pronouns": ""}});
+        let resp = json!({"user_profile": {"pronouns": "she/her"}});
         assert_eq!(
             applied_mismatch(&payload, &resp),
-            Some(("pronouns".to_string(), "they/them".to_string(), "".to_string()))
+            Some(("pronouns".to_string(), "they/them".to_string(), "she/her".to_string()))
         );
+    }
+
+    #[test]
+    fn applied_mismatch_ignores_an_empty_echo() {
+        // the blind route echoes "" whether or not the write landed (issue #2)
+        let payload = json!({"pronouns": "they/them"});
+        let resp = json!({"user_profile": {"pronouns": ""}});
+        assert_eq!(applied_mismatch(&payload, &resp), None);
     }
 
     #[test]
