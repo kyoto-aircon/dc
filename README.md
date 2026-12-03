@@ -135,6 +135,10 @@ git tag v0.2.0 && git push origin v0.2.0   # after bumping version in Cargo.toml
 watch→send cycle per reply, `--since` discipline, verification-by-read-back, pitfalls).
 Feature deep-dives live in `skill/references/`.
 
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 kyoto-aircon.
+
 ## Warning
 
 This drives the Discord REST API with a **user token** — self-botting under Discord's
