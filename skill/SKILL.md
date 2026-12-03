@@ -167,6 +167,10 @@ checkpoint to disk, so a killed daemon costs one page instead of the run.
 - **401 means the token, 429 means pacing.** 429 is retried in-process from
   `retry_after` (3 attempts, 10 s cap). A 401 on an env token is terminal until
   `DISCORD_TOKEN` is fixed or the debug browser is re-logged-in.
+- **`captcha required` means a human must clear it.** Discord challenges some
+  user-account writes with hCaptcha; `dc` reports `captcha required (<code> on <route>)`
+  and there is no headless answer. Have the owner complete the challenge once in the
+  official client, then retry — the payload is fine, so do not rewrite the request.
 - **`dc members <guild>` returns empty** on a user token; resolve people with `dc who`
   for group chats, and harvest `author_id` from `read --json` for servers.
 - **Slash commands cannot be invoked.** `dc send "/fm x"` posts literal text; running an
