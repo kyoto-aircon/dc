@@ -296,27 +296,8 @@ fn customisation_tools() -> Vec<ToolDef> {
             // the registry is built once at server start (9 small structs)
             let spec: &'static profile::ToolSpec = Box::leak(Box::new(spec));
             let write = spec.name != "discord_profile_show";
-            // image tools accept https:// URLs ONLY on the MCP surface — local
-            // file paths (and plain http) stay CLI-only, so no local path is
-            // ever put on the MCP surface
-            let image_tool = matches!(
-                spec.name,
-                "discord_profile_set_avatar" | "discord_profile_set_banner"
-            );
             let mut input_schema = spec.input_schema.clone();
-            let mut description = spec.description;
-            if image_tool {
-                description = if spec.name == "discord_profile_set_avatar" {
-                    "Set the avatar from an https:// URL; decoded, resized and sent as a base64 data URI (PATCH /users/@me avatar). MCP surface: https URLs only — local paths are CLI-only."
-                } else {
-                    "Set the profile banner from an https:// URL; decoded, resized and sent as a base64 data URI (PATCH /users/@me/profile banner). MCP surface: https URLs only — local paths are CLI-only."
-                };
-                if let Some(props) = input_schema.get_mut("properties").and_then(Value::as_object_mut) {
-                    if let Some(src) = props.get_mut("source") {
-                        *src = str_prop("https:// URL of the image (MCP surface: https only, local paths are CLI-only)");
-                    }
-                }
-            }
+            let description = spec.description;
             if write {
                 if let Some(props) = input_schema.get_mut("properties").and_then(Value::as_object_mut) {
                     props.insert(
@@ -334,19 +315,7 @@ fn customisation_tools() -> Vec<ToolDef> {
                 destructive: false,
                 dry_run_default: if write { Some(true) } else { None },
                 input_schema,
-                to_argv: Arc::new(move |input| {
-                    if image_tool {
-                        if let Some(s) = input.get("source").and_then(Value::as_str) {
-                            if !s.starts_with("https://") {
-                                return Err(format!(
-                                    "{}: 'source' must be an https:// URL on the MCP surface (local paths and http:// are CLI-only)",
-                                    spec.name
-                                ));
-                            }
-                        }
-                    }
-                    spec.to_argv(input)
-                }),
+                to_argv: Arc::new(move |input| spec.to_argv(input)),
             }
         })
         .collect()
@@ -1142,33 +1111,42 @@ mod tests {
         assert_eq!(argv, vec!["profile", "set", "about", "- ok", "--dry-run"]);
     }
 
-    // fix: avatar/banner on the MCP surface take https:// URLs only
+    // fix: avatar/banner take local paths and https:// URLs on the MCP surface
     #[test]
-    fn image_tools_accept_https_only_on_mcp() {
+    fn image_tools_accept_local_paths_and_urls() {
         let tools = full_registry();
         for name in ["discord_profile_set_avatar", "discord_profile_set_banner"] {
             let t = tools.iter().find(|t| t.name == name).unwrap();
-            let err = t.argv_for(&json!({"source": "/tmp/a.png"})).unwrap_err();
-            assert!(err.contains("https://"), "{name}: {err}");
-            let err = t.argv_for(&json!({"source": "http://x/a.png"})).unwrap_err();
-            assert!(err.contains("https://"), "{name}: {err}");
             let base = if name.ends_with("avatar") { "avatar" } else { "banner" };
-            let argv = t
-                .argv_for(&json!({"source": "https://x/a.png"}))
-                .unwrap();
+            // a path already on disk maps straight through; plain http:// stays
+            // refused by profile::read_source, not here
+            let local = r"C:\Users\me\a.png";
+            let argv = t.argv_for(&json!({"source": local})).unwrap();
             assert_eq!(
                 argv,
-                vec!["profile", "set", base, "https://x/a.png", "--dry-run"]
+                vec!["profile", "set", base, local, "--dry-run"],
+                "{name}"
             );
-            // the schema on the wire says https-only too
+            let url = "https://x/a.png";
+            let argv = t.argv_for(&json!({"source": url})).unwrap();
+            assert_eq!(
+                argv,
+                vec!["profile", "set", base, url, "--dry-run"],
+                "{name}"
+            );
+            // the schema on the wire promises a local path, not https-only
             let src = t
                 .input_schema
                 .get("properties")
                 .and_then(|p| p.get("source"))
                 .and_then(|s| s.get("description"))
                 .and_then(Value::as_str)
-                .unwrap();
-            assert!(src.contains("https"), "{name}: {src}");
+                .unwrap()
+                .to_lowercase();
+            assert!(src.contains("local"), "{name}: {src}");
+            assert!(!src.contains("https only"), "{name}: {src}");
+            assert!(!src.contains("https:// only"), "{name}: {src}");
+            assert!(!t.description.contains("https URLs only"), "{name}");
         }
     }
 
