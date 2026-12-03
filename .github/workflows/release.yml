@@ -81,8 +81,8 @@ jobs:
   # The dc repo is private, so release-asset URLs 404 for Scoop's unauthenticated
   # downloader. Mirror the Windows exe into the public GitLab scoop-bucket's
   # package registry and bump version.txt there, so `scoop update` picks up new
-  # versions. No-op until the GITLAB_SCOOP_TOKEN secret (a GitLab PAT with
-  # api scope on npid-ultimate/scoop-bucket) is added to this repo.
+  # versions. Needs the repo secret GITLAB_BUCKET_TOKEN: a GitLab PAT with
+  # api scope on npid-ultimate/scoop-bucket. Unset = every step skips.
   mirror-to-scoop:
     needs: build
     runs-on: ubuntu-latest
@@ -90,32 +90,32 @@ jobs:
       SCOOP_PROJECT: 89800088 # npid-ultimate/scoop-bucket
       # `secrets` is not a valid context in a job-level `if`, so the token is
       # lifted into env and each step gates on that: empty = a no-op job
-      GITLAB_SCOOP_TOKEN: ${{ secrets.GITLAB_SCOOP_TOKEN }}
+      GITLAB_BUCKET_TOKEN: ${{ secrets.GITLAB_BUCKET_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-        if: env.GITLAB_SCOOP_TOKEN != ''
+        if: env.GITLAB_BUCKET_TOKEN != ''
       - uses: actions/download-artifact@v4
-        if: env.GITLAB_SCOOP_TOKEN != ''
+        if: env.GITLAB_BUCKET_TOKEN != ''
         with:
           name: dc-windows-x86_64.exe
           path: dist
       - name: upload exe to the bucket package registry
-        if: env.GITLAB_SCOOP_TOKEN != ''
+        if: env.GITLAB_BUCKET_TOKEN != ''
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
           curl -sf -X PUT \
-            -H "PRIVATE-TOKEN: $GITLAB_SCOOP_TOKEN" \
+            -H "PRIVATE-TOKEN: $GITLAB_BUCKET_TOKEN" \
             -H "Content-Type: application/octet-stream" \
             --data-binary @dist/dc-windows-x86_64.exe \
             "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/packages/generic/dc/${ver}/dc.exe"
       - name: bump version.txt in the bucket repo
-        if: env.GITLAB_SCOOP_TOKEN != ''
+        if: env.GITLAB_BUCKET_TOKEN != ''
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
           curl -sf -X POST \
-            -H "PRIVATE-TOKEN: $GITLAB_SCOOP_TOKEN" \
+            -H "PRIVATE-TOKEN: $GITLAB_BUCKET_TOKEN" \
             -H "Content-Type: application/json" \
             -d "{\"branch\":\"main\",\"commit_message\":\"dc ${ver}\",\"actions\":[{\"action\":\"update\",\"file_path\":\"version.txt\",\"content\":\"${ver}\\n\"}]}" \
             "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/repository/commits"
