@@ -85,31 +85,37 @@ jobs:
   # api scope on npid-ultimate/scoop-bucket) is added to this repo.
   mirror-to-scoop:
     needs: build
-    if: ${{ secrets.GITLAB_SCOOP_TOKEN != '' }}
     runs-on: ubuntu-latest
     env:
       SCOOP_PROJECT: 89800088 # npid-ultimate/scoop-bucket
+      # `secrets` is not a valid context in a job-level `if`, so the token is
+      # lifted into env and each step gates on that: empty = a no-op job
+      GITLAB_SCOOP_TOKEN: ${{ secrets.GITLAB_SCOOP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        if: env.GITLAB_SCOOP_TOKEN != ''
       - uses: actions/download-artifact@v4
+        if: env.GITLAB_SCOOP_TOKEN != ''
         with:
           name: dc-windows-x86_64.exe
           path: dist
       - name: upload exe to the bucket package registry
+        if: env.GITLAB_SCOOP_TOKEN != ''
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
           curl -sf -X PUT \
-            -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_SCOOP_TOKEN }}" \
+            -H "PRIVATE-TOKEN: $GITLAB_SCOOP_TOKEN" \
             -H "Content-Type: application/octet-stream" \
             --data-binary @dist/dc-windows-x86_64.exe \
             "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/packages/generic/dc/${ver}/dc.exe"
       - name: bump version.txt in the bucket repo
+        if: env.GITLAB_SCOOP_TOKEN != ''
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
           curl -sf -X POST \
-            -H "PRIVATE-TOKEN: ${{ secrets.GITLAB_SCOOP_TOKEN }}" \
+            -H "PRIVATE-TOKEN: $GITLAB_SCOOP_TOKEN" \
             -H "Content-Type: application/json" \
             -d "{\"branch\":\"main\",\"commit_message\":\"dc ${ver}\",\"actions\":[{\"action\":\"update\",\"file_path\":\"version.txt\",\"content\":\"${ver}\\n\"}]}" \
             "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/repository/commits"
