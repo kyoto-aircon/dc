@@ -84,6 +84,16 @@ feature → command → endpoint table and non-goals.
 
 ## Install
 
+Via Scoop (Windows), using the personal bucket on GitLab:
+
+```powershell
+scoop bucket add npid https://gitlab.com/npid-ultimate/scoop-bucket.git
+scoop update
+scoop install dc   # installs dc.exe from the latest v-tag GitHub release
+```
+
+From source:
+
 ```bash
 cargo build --release
 # binary at target/release/dc (dc.exe on Windows)
