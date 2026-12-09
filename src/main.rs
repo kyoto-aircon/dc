@@ -29,6 +29,8 @@ pub mod mcp;
 pub mod profile;
 // phase 6 — granular MCP controls: the [mcp] policy matrix
 pub mod mcp_policy;
+// interactive hCaptcha relay for challenged writes
+pub mod captcha;
 
 const API: &str = "https://discord.com/api/v9";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
@@ -571,6 +573,9 @@ fn api_core(
     let ser = lim.serialization_lock(&route);
     let _ser = ser.lock().map_err(|_| "limiter lock poisoned".to_string())?;
     let mut attempt: u8 = 0;
+    // headers from a human-solved captcha, sent on the retry; at most two prompts
+    let mut solved: Option<captcha::Solution> = None;
+    let mut prompts: u8 = 0;
     loop {
         attempt += 1;
         lim.wait_global();
@@ -581,6 +586,10 @@ fn api_core(
             .request(method, &format!("{API}{path}"))
             .set("Authorization", tok)
             .set("Accept", "application/json");
+        let req = match &solved {
+            Some(sol) => sol.headers().into_iter().fold(req, |r, (k, v)| r.set(k, &v)),
+            None => req,
+        };
         let resp = match payload {
             Payload::Json(b) => match b {
                 Some(v) => req.set("Content-Type", "application/json").send_json(v.clone()),
@@ -620,6 +629,19 @@ fn api_core(
                         // branch: "token invalid or expired" is the most misleading
                         // possible answer to a captcha
                         if let Some(msg) = captcha_blocked(code, method, path, &text) {
+                            if code == 400 && prompts < 2 && captcha::enabled() {
+                                if let Some(ch) = captcha::parse(&text) {
+                                    prompts += 1;
+                                    attempt = 0;
+                                    match captcha::solve(&ch) {
+                                        Ok(sol) => {
+                                            solved = Some(sol);
+                                            continue;
+                                        }
+                                        Err(e) => return Err(format!("{msg} ({e})")),
+                                    }
+                                }
+                            }
                             return Err(msg);
                         }
                         if code == 401 || code == 403 {

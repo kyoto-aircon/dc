@@ -69,6 +69,15 @@ accept **references only** (`token_env` / `token_envfile` / `token_cmd`); any to
 literal in `dc.toml` — even embedded in a longer string — is refused with exit 2 and the
 value is never printed.
 
+### Captchas
+
+When Discord challenges a write with hCaptcha (common on avatar and display-name
+changes), dc opens a one-shot page on `127.0.0.1` in your default browser. Tick the
+box and dc retries the request with `X-Captcha-Key` / `X-Captcha-Rqtoken` /
+`X-Captcha-Session-Id`. A human always solves it; dc never solves captchas itself.
+The page waits 120 s, then the call fails with `captcha required`. Set
+`DC_CAPTCHA=off` to skip the page and fail straight away.
+
 ## Configuration
 
 Optional `dc.toml`; search order `--config` > `$DC_CONFIG` > platform config dir
