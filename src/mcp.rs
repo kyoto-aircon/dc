@@ -195,6 +195,24 @@ pub fn tool_registry() -> Vec<ToolDef> {
             to_argv: Arc::new(map_poll),
         },
         ToolDef {
+            name: "discord_watch",
+            group: ToolGroup::Read,
+            description: "Block up to `timeout` seconds (default 60) until new messages arrive, then return them (empty on timeout). Optional `since` message id. Maps to `dc watch`.",
+            read_only: true,
+            destructive: false,
+            dry_run_default: None,
+            input_schema: obj(
+                json!({
+                    "channel": channel_prop(),
+                    "timeout": int_prop(1, 300, "max seconds to wait (default 60)"),
+                    "since": str_prop("numeric message id; only newer messages are returned. Omit and any recent cached messages return at once; pass the newest id you have to truly wait"),
+                    "json": bool_prop("return a JSON array (default true; false gives `<id> <author>: <text>` lines)"),
+                }),
+                &["channel"],
+            ),
+            to_argv: Arc::new(map_watch),
+        },
+        ToolDef {
             name: "discord_send",
             group: ToolGroup::Write,
             description: "Post a plain message. Maps to `dc send`. dry_run defaults to TRUE: the payload is returned, nothing is posted, unless dry_run is explicitly false.",
@@ -559,6 +577,23 @@ fn map_poll(args: &Value) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+fn map_watch(args: &Value) -> Result<Vec<String>, String> {
+    check_keys(args, &["channel", "timeout", "since", "json"])?;
+    let mut argv = vec!["watch".to_string(), req_str(args, "channel")?];
+    if let Some(t) = opt_int(args, "timeout", 1, 300)? {
+        argv.push("--timeout".to_string());
+        argv.push(t.to_string());
+    }
+    if args.get("since").map_or(false, |v| !v.is_null()) {
+        argv.push("--since".to_string());
+        argv.push(req_id(args, "since")?);
+    }
+    if json_flag(args)? {
+        argv.push("--json".to_string());
+    }
+    Ok(argv)
+}
+
 fn map_send(args: &Value) -> Result<Vec<String>, String> {
     check_keys(args, &["channel", "text", "dry_run", "typing", "json"])?;
     let mut argv = vec![
@@ -887,6 +922,7 @@ mod tests {
             "discord_read" => json!({"channel": "me"}),
             "discord_find" => json!({"channel": "c", "needle": "hi"}),
             "discord_poll" => json!({"channel": "c", "since": "42"}),
+            "discord_watch" => json!({"channel": "c", "timeout": 5}),
             "discord_send" => json!({"channel": "c", "text": "yo"}),
             "discord_reply" => json!({"channel": "c", "message_id": "123", "text": "yo"}),
             "discord_del" => json!({"channel": "c", "message_id": "123"}),
@@ -908,6 +944,7 @@ mod tests {
                 "discord_read",
                 "discord_find",
                 "discord_poll",
+                "discord_watch",
                 "discord_send",
                 "discord_reply",
                 "discord_del",
@@ -922,7 +959,7 @@ mod tests {
 
     #[test]
     fn internal_commands_are_never_exposed() {
-        const EXCLUDED: [&str; 4] = ["serve", "stop", "watch", "attach"];
+        const EXCLUDED: [&str; 3] = ["serve", "stop", "attach"];
         for def in tool_registry() {
             assert!(
                 !EXCLUDED.contains(&def.name),
