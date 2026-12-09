@@ -1982,6 +1982,15 @@ fn watch_loop(
                 .collect::<Vec<Value>>()
         };
         if !fresh.is_empty() {
+            if ra.json {
+                let rows: Vec<Value> = fresh
+                    .iter()
+                    .map(|m| {
+                        json!({"id": id_of(m), "author": author(m), "content": m.get("content")})
+                    })
+                    .collect();
+                return Ok(Value::Array(rows).to_string());
+            }
             let mut out = Vec::new();
             for m in &fresh {
                 out.push(format!(

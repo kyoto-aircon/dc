@@ -22,6 +22,7 @@ daemon; that is accepted, not worked around.
 | `discord_read` | `dc read <ch> [-n] [--fresh] [--before id]` | read-only |
 | `discord_find` | `dc find <ch> <needle>` | read-only |
 | `discord_poll` | `dc poll <ch> --since <id>` | read-only |
+| `discord_watch` | `dc watch <ch> [--timeout N] [--since <id>]` | read-only, blocks up to N s |
 | `discord_send` | `dc send <ch> <text>` | write, **dry_run defaults to true** |
 | `discord_reply` | `dc reply <ch> <msg_id> <text>` | write, **dry_run defaults to true** |
 | `discord_del` | `dc del <ch> <msg_id>` | write, **destructive** |
