@@ -30,6 +30,8 @@ pub struct Challenge {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Solution {
     pub key: String,
+    /// the solving browser's user agent; Discord checks the retry against it
+    pub ua: Option<String>,
     pub rqtoken: Option<String>,
     pub session_id: Option<String>,
 }
@@ -38,6 +40,9 @@ impl Solution {
     /// Headers Discord expects on the retried request.
     pub fn headers(&self) -> Vec<(&'static str, String)> {
         let mut h = vec![("X-Captcha-Key", self.key.clone())];
+        if let Some(ua) = &self.ua {
+            h.push(("User-Agent", ua.clone()));
+        }
         if let Some(t) = &self.rqtoken {
             h.push(("X-Captcha-Rqtoken", t.clone()));
         }
@@ -100,7 +105,7 @@ body{{display:grid;place-items:center}}#s{{text-align:center;margin-top:12px;opa
 <body><div><div id="c"></div><div id="s">dc needs one tick to finish</div></div>
 <script>
 var SK={sk},RQ={rq},INV={inv};
-function done(t){{fetch({dp},{{method:'POST',body:t}}).then(function(){{
+function done(t){{fetch({dp},{{method:'POST',body:JSON.stringify({{t:t,ua:navigator.userAgent}})}}).then(function(){{
   document.getElementById('s').textContent='done, closing';setTimeout(function(){{window.close()}},400);}});}}
 function dcInit(){{
   var id=hcaptcha.render('c',{{sitekey:SK,theme:'dark',size:INV?'invisible':'normal',callback:done}});
@@ -134,7 +139,36 @@ fn random_hex() -> String {
     out
 }
 
+/// A Chromium-family browser, so the token is minted with a UA close to dc's own
+/// and privacy forks (LibreWolf, resistFingerprinting) don't stall the widget.
+fn chromium() -> Option<String> {
+    if let Ok(b) = std::env::var("DC_BROWSER") {
+        if !b.is_empty() {
+            return Some(b);
+        }
+    }
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    [
+        format!(r"{local}\imput\Helium\Application\chrome.exe"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
+        format!(r"{local}\Google\Chrome\Application\chrome.exe"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string(),
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists())
+}
+
 fn open_browser(url: &str) {
+    // small app window: no tabs, no address bar, gone after the tick
+    if let Some(bin) = chromium() {
+        if std::process::Command::new(bin)
+            .args([&format!("--app={url}"), "--window-size=420,620"])
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
     #[cfg(windows)]
     let r = std::process::Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
@@ -197,6 +231,32 @@ fn read_request(s: &mut TcpStream) -> Option<(String, String, String)> {
     Some((method, path, String::from_utf8_lossy(&body).to_string()))
 }
 
+/// The page posts `{"t": token, "ua": userAgent}`; a bare token is accepted too.
+fn parse_done(body: &str) -> (String, Option<String>) {
+    match serde_json::from_str::<Value>(body.trim()) {
+        Ok(v) if v.is_object() => (
+            v.get("t").and_then(Value::as_str).unwrap_or("").to_string(),
+            v.get("ua")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
+        ),
+        _ => (body.trim().to_string(), None),
+    }
+}
+
+/// Discord's reason when it re-challenges a retried request, e.g. `invalid-response`.
+pub fn rejection_reason(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let keys: Vec<&str> = v
+        .get("captcha_key")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(", "))
+}
+
 /// Show the challenge to the human and wait for the token.
 pub fn solve(c: &Challenge) -> Result<Solution, String> {
     let listener =
@@ -230,8 +290,13 @@ pub fn solve(c: &Challenge) -> Result<Solution, String> {
             respond(&mut s, "200 OK", "text/html; charset=utf-8", &html);
         } else if method == "POST" && path == done_path && !body.trim().is_empty() {
             respond(&mut s, "200 OK", "text/plain", "ok");
+            let (key, ua) = parse_done(&body);
+            if key.is_empty() {
+                continue;
+            }
             return Ok(Solution {
-                key: body.trim().to_string(),
+                key,
+                ua,
                 rqtoken: c.rqtoken.clone(),
                 session_id: c.session_id.clone(),
             });
@@ -272,6 +337,7 @@ mod tests {
     fn headers_include_only_present_fields() {
         let s = Solution {
             key: "k".into(),
+            ua: None,
             rqtoken: None,
             session_id: Some("sid".into()),
         };
@@ -296,5 +362,30 @@ mod tests {
         };
         let p = page(&c, "/x/done");
         assert!(!p.contains("</script><b>"));
+    }
+
+    #[test]
+    fn done_body_carries_token_and_ua() {
+        assert_eq!(
+            parse_done(r#"{"t":"tok","ua":"Mozilla/5.0 X"}"#),
+            ("tok".into(), Some("Mozilla/5.0 X".into()))
+        );
+        assert_eq!(parse_done("tok"), ("tok".into(), None));
+        let s = Solution {
+            key: "k".into(),
+            ua: Some("U".into()),
+            rqtoken: None,
+            session_id: None,
+        };
+        assert!(s.headers().contains(&("User-Agent", "U".into())));
+    }
+
+    #[test]
+    fn rejection_reason_lists_captcha_errors() {
+        assert_eq!(
+            rejection_reason(r#"{"captcha_key":["invalid-response"]}"#).as_deref(),
+            Some("invalid-response")
+        );
+        assert_eq!(rejection_reason(r#"{"captcha_key":[]}"#), None);
     }
 }

@@ -628,7 +628,12 @@ fn api_core(
                         // a challenge body is unambiguous, so it wins over the auth
                         // branch: "token invalid or expired" is the most misleading
                         // possible answer to a captcha
-                        if let Some(msg) = captcha_blocked(code, method, path, &text) {
+                        if let Some(mut msg) = captcha_blocked(code, method, path, &text) {
+                            if solved.is_some() {
+                                if let Some(why) = captcha::rejection_reason(&text) {
+                                    msg = format!("{msg} [previous solve rejected: {why}]");
+                                }
+                            }
                             if code == 400 && prompts < 2 && captcha::enabled() {
                                 if let Some(ch) = captcha::parse(&text) {
                                     prompts += 1;
@@ -645,6 +650,13 @@ fn api_core(
                             return Err(msg);
                         }
                         if code == 401 || code == 403 {
+                            if solved.is_some() {
+                                // after a captcha solve this is a rejection of the solve, not the token
+                                return Err(format!(
+                                    "http {code} on {method} {path} after captcha solve: {}",
+                                    truncate_chars(&text, 300)
+                                ));
+                            }
                             return Err(format!(
                                 "{AUTH_REJECTED} ({code}) — token invalid or expired: check DISCORD_TOKEN, or log in again in the debug browser"
                             ));
