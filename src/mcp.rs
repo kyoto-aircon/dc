@@ -584,7 +584,7 @@ fn map_watch(args: &Value) -> Result<Vec<String>, String> {
         argv.push("--timeout".to_string());
         argv.push(t.to_string());
     }
-    if args.get("since").map_or(false, |v| !v.is_null()) {
+    if args.get("since").is_some_and(|v| !v.is_null()) {
         argv.push("--since".to_string());
         argv.push(req_id(args, "since")?);
     }
