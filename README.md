@@ -1,154 +1,80 @@
-# dc — low-profile Discord CLI for agents
+# dc v2 — Discord toolkit for agents
 
-A single-binary Discord client built for scripted/agent use: short commands, compact
-output, no TUI, and a warm loopback daemon so cached reads come back in tens of
-milliseconds.
+A single Rust binary that gives an agent the user's own Discord account: one typed operation catalogue drives both the CLI and the MCP server, backed by a per-profile loopback daemon that owns the token, rate limiter, captcha relay and shared Gateway connection.
 
-- **Agent-first CLI** — `--json` on any command, `--dry-run` on every write.
-- **MCP server** — `dc mcp` speaks stdio MCP for agent hosts, with a server-enforced
-  `[mcp]` policy matrix (20 tools; details in `skill/references/mcp.md`).
-- **Multi-account** — one daemon session per account; routed by a versioned protocol
-  that never guesses (`skill/references/accounts.md`).
-- **Profile & parity** — `dc profile ...` plus edit/reactions/pins/threads/embeds/
-  cursors/friends (`skill/references/profile.md`, `skill/references/parity.md`,
-  `PARITY.md`).
-- **Config file** — `dc.toml`, precedence `flag > env > config > default`; secrets only
-  as references (`skill/references/config.md`).
+- **Personal account token** (user token), never a bot token. Resolution: `--token` → `$DISCORD_TOKEN` → config `token_env` → `.env` → stored credential → CDP fallback. The token is never logged or echoed.
+- **One catalogue** (`src/catalogue.rs`) generates CLI help, JSON schemas and MCP tools. `cargo test` checks every operation has a tool.
+- **Writes preview by default.** Call once to get a `confirm` token, then call again with `execute=true` and `confirm`. Destructive writes need a separate operator approval (`dc approve <token>`) unless `approval = "off"`.
+- **Never guesses.** Duplicate names return `ambiguous_target` with candidates; stale aliases return `stale_alias`.
+- **Separate config tree** (`dc-v2`, default port 8791) so the installed v1 dc is untouched.
 
-```
-dc me                                  who the token belongs to
-dc dms                                 DM / group channels with ids
-dc read <ch> -n 10                     recent messages, id author: text
-dc find <ch> <needle>                  id of the newest message containing needle
-dc send <ch> <text>                    plain message
-dc reply <ch> <msg_id> <text>          message with an exact quote
-dc del <ch> <msg_id>                   delete own message
-dc poll <ch> --since <id>              only messages newer than id
-dc accounts                            list configured accounts + live identity
-dc profile show                        profile summary
-dc stop                                stop the daemon
-dc serve                               run the daemon (auto-spawned)
-dc mcp                                 stdio MCP server for agent hosts
-```
-
-`<ch>` accepts a numeric channel id, `me`, or a case-insensitive substring of a DM/group
-name. `--dry-run` prints the payload instead of posting. Full command list and flags:
-`skill/SKILL.md`.
-
-## Install
-
-Via Scoop (Windows), using the personal bucket on GitLab:
-
-```powershell
-scoop bucket add npid https://gitlab.com/npid-ultimate/scoop-bucket.git
-scoop update
-scoop install dc   # installs dc.exe from the latest v-tag GitHub release
-```
-
-From source:
+## Quick start
 
 ```bash
 cargo build --release
-# binary at target/release/dc (dc.exe on Windows)
+dc setup --token <user-token>     # stores it under the dc-v2 profile dir and verifies identity
+dc doctor                         # token, identity, config
+dc help                           # every operation, grouped
+dc help send                      # arguments for one operation
+dc read random                    # resolve by name, id, link or alias
+dc send random "hello"            # preview → returns confirm token
+dc send random "hello" --execute --confirm <token>
+dc delete random 123 --execute --confirm <token>   # may return approval_required
+dc approve <token>                # operator runs this in a terminal
+dc mcp                            # stdio MCP server (tools named discord_<op>)
 ```
 
-Deps: `ureq` (rustls), `serde_json`, `toml`, `rmcp` + `tokio` (MCP), `image` (profile
-images). Core builds on Linux/macOS too — CI tests on Ubuntu and releases ship a Linux
-binary; Windows is the primary target (Scoop ships `dc.exe`).
-
-## Token & security
-
-First hit wins: `--token` (argv is visible in the process list — avoid) →
-`$DISCORD_TOKEN` → `.env` (`./`, `$HOME`, or next to the binary) → CDP
-`localStorage['token']` from a debug Chromium on `127.0.0.1:9222` (dc launches one
-itself if none is running; override with `DC_BROWSER` / `DC_BROWSER_PROFILE`).
-Env/.env works headless — the browser is only the fallback.
-
-The token is held in daemon memory and never written, logged, or echoed. Config files
-accept **references only** (`token_env` / `token_envfile` / `token_cmd`); any token
-literal in `dc.toml` — even embedded in a longer string — is refused with exit 2 and the
-value is never printed.
-
-### Captchas
-
-When Discord challenges a write with hCaptcha (common on avatar and display-name
-changes), dc opens a one-shot page on `127.0.0.1` in your default browser. Tick the
-box and dc retries the request with `X-Captcha-Key` / `X-Captcha-Rqtoken` /
-`X-Captcha-Session-Id`. A human always solves it; dc never solves captchas itself.
-The page waits 120 s, then the call fails with `captcha required`. Set
-`DC_CAPTCHA=off` to skip the page and fail straight away.
+`--profile <name>` selects a profile; `--port <n>` overrides the daemon port.
 
 ## Configuration
 
-Optional `dc.toml`; search order `--config` > `$DC_CONFIG` > platform config dir
-(`%APPDATA%/dc/` on Windows, `$XDG_CONFIG_HOME/dc/` or `~/.config/dc/` elsewhere). No
-file = built-in defaults, silently. Every setting resolves `--flag` > env > config >
-default. `[daemon]` owns port (8790, loopback-only, permanent), idle timeout, auto_spawn.
+`%APPDATA%/dc-v2/profiles/<profile>/config.toml` (or `$XDG_CONFIG_HOME/dc-v2`, or `DC_V2_CONFIG_DIR`):
 
-Full flag/env/config-key table, token references, examples: `skill/references/config.md`.
+```toml
+profile = "default"
+port = 8791
+approval = "destructive"   # or "off"
+token_env = "DISCORD_TOKEN"
+[[aliases]]
+kind = "channel"
+name = "chat"
+id = "123456789"
+```
 
-## MCP server (`dc mcp`)
+A literal `token` key in config is refused; use `token_env` or `dc setup`.
 
-`dc mcp` runs a stdio MCP server (official `rmcp` SDK) that forwards each tool call to
-the loopback daemon as one JSON line. 20 tools: 10 core (`discord_me` …
-`discord_send` / `discord_reply` with dry-run default true, `discord_del` destructive,
-`discord_typing`, read tools), 9 `discord_profile_*` customisation tools, and
-`discord_accounts`. `serve`/`stop`/`watch`/`attach` are never exposed, and no tool path
-can reach the token. `[mcp]` in `dc.toml` is a strict, server-enforced policy matrix
-(group toggles, per-tool overrides, `allowed_accounts`); disabled tools are absent from
-`tools/list` and uncallable.
+## Captcha
 
-Full tool table, policy examples, hardening rules: `skill/references/mcp.md`.
-
-## Multiple accounts
-
-`[accounts.<id>]` in `dc.toml`, each with a token reference and optional note; select
-per call with `--account <id>` / `DC_ACCOUNT` / `[defaults] account`. The daemon keeps
-one session per account (token, rate buckets, cache) and the v2 envelope routes
-unambiguously — multiple accounts with no default is a clean error, never a silent
-wrong-account reply. `dc accounts` lists ids and live identity, never tokens.
-
-Details: `skill/references/accounts.md`.
+Challenged writes open a one-shot local browser page for the human to tick, then retry with the captcha headers. `DC_CAPTCHA=off` fails fast with `captcha_required`.
 
 ## Architecture
 
 ```
-dc <cmd> ── loopback 127.0.0.1:8790 ──► dc serve (warm)
-                                         ├─ one session per account
-                                         ├─ ureq agent, keep-alive TLS
-                                         └─ message cache, 30s TTL
-dc mcp ── stdio MCP ──► same daemon (tool call = one JSON line)
+dc <op> ── loopback JSON line ──► dc serve (per profile)
+dc mcp  ── stdio MCP ───────────► same daemon
+                                   ├─ REST client + rate limiter
+                                   ├─ captcha relay
+                                   ├─ pending previews / approvals
+                                   └─ shared Gateway + event buffers
 ```
 
-The client forwards argv as one JSON line and prints the reply; if nothing is listening
-it spawns `dc serve` and retries for 600ms. The daemon idles out after 10 minutes; a
-panicking request answers `{"ok":false,"err":"internal panic"}` without poisoning it.
+`watch` long-polls the Gateway buffer and reports `gap: true` after a reconnect or buffer overflow. Active watches and voice need a running process; no background recording.
 
-Measured from Sydney (API in the US): cached `read` 29-34ms, `--fresh` read ~380ms,
-`send` ~535ms, cold first call 947ms once. The REST floor is distance, not code.
-
-## Development: CI & releases
-
-CI runs `cargo build` + `cargo test` + `cargo clippy --all-targets -- -D warnings` on
-push/PR (`.github/workflows/ci.yml`). Releases are semver tags `vX.Y.Z` matching
-`Cargo.toml`: pushing one publishes a GitHub Release with Windows + Linux binaries
-(`.github/workflows/release.yml`).
+## Verification
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0   # after bumping version in Cargo.toml
+cargo test
+cargo clippy --all-targets -- -D warnings
+python bench/mock_discord.py 18080 18081 &   # deterministic mock REST + Gateway
+python bench/run_benchmark.py                # 10 cold-start tasks × 3 runs through real MCP
 ```
 
-## Agent skill
+See `docs/inventory.md` for implemented vs planned Discord surface, and `docs/superpowers/specs/2026-12-12-dc-rewrite-design.md` for the design.
 
-`skill/SKILL.md` is the operating manual for an agent driving this CLI (one
-watch→send cycle per reply, `--since` discipline, verification-by-read-back, pitfalls).
-Feature deep-dives live in `skill/references/`.
+## Warning
+
+This drives Discord with a **user token** — self-botting under Discord's Terms of Service; an account can be terminated. Use an account you can afford to lose.
 
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright (c) 2026 kyoto-aircon.
-
-## Warning
-
-This drives the Discord REST API with a **user token** — self-botting under Discord's
-Terms of Service; an account can be terminated. Use an account you can afford to lose.

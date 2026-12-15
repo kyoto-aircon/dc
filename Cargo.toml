@@ -1,6 +1,6 @@
 [package]
 name = "dc"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -13,4 +13,5 @@ rmcp = { version = "3", default-features = false, features = ["server", "transpo
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # phase 4: decode/resize/encode for profile avatar/banner data URIs (first heavyweight dep)
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+serde = { version = "1.0.230", features = ["derive"] }
