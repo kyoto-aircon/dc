@@ -57,8 +57,14 @@ fn gateway_once(token: &auth::Token, state: &Arc<Mutex<GatewayState>>) -> Result
     use tungstenite::Message;
     let url = std::env::var("DC_GATEWAY_URL").unwrap_or_else(|_| GATEWAY_URL.to_string());
     let (mut ws, _) = tungstenite::connect(&url).map_err(|e| format!("gateway connect: {e}"))?;
-    if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_mut() {
-        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    match ws.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(s) => {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(s) => {
+            let _ = s.get_mut().set_read_timeout(Some(Duration::from_millis(500)));
+        }
+        _ => {}
     }
     let mut heartbeat = Duration::from_secs(41);
     let mut last_hb = Instant::now();
@@ -249,9 +255,12 @@ fn handle(mut stream: TcpStream, daemon: Arc<Mutex<Daemon>>) {
     }
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
+    let override_token = req.get("token").and_then(Value::as_str).map(auth::Token::new);
     let reply = {
         let mut d = daemon.lock().unwrap_or_else(|e| e.into_inner());
         let Daemon { discord, config, pending, actor, gateway } = &mut *d;
+        let override_discord = override_token.map(Discord::new);
+        let discord = override_discord.as_ref().unwrap_or(discord);
         let mut ctx = Ctx {
             discord,
             config,

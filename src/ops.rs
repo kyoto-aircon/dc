@@ -503,7 +503,7 @@ impl<'a> Ctx<'a> {
             }
             "voice_states" => {
                 let g = r.resolve_guild(&req_s(args, "guild")?)?;
-                Plan { method: "GET".into(), path: format!("/guilds/{}/voice-states", g.id), body: None, target: json!({"kind": "guild", "id": g.id, "label": g.label}), raw: None }
+                Plan { method: "GET".into(), path: format!("/guilds/{}/voice-states/@me", g.id), body: None, target: json!({"kind": "guild", "id": g.id, "label": g.label}), raw: None }
             }
             "webhooks" => {
                 let c = r.resolve_channel(&req_s(args, "channel")?, None)?;

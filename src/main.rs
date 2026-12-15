@@ -27,12 +27,17 @@ fn main() {
     }
     let cmd = argv[0].as_str();
     let rest = &argv[1..];
-    let (profile, port, token, args) = match parse_common(rest) {
+    let (profile, port, token, mut args, positionals) = match parse_common(rest) {
         Ok(v) => v,
         Err(e) => fail(&e, 2),
     };
     match cmd {
-        "setup" => setup(&profile, token.as_deref(), &args),
+        "setup" => {
+            if let Some(p) = positionals.first() {
+                args.insert("token".into(), json!(p));
+            }
+            setup(&profile, token.as_deref(), &args)
+        }
         "logout" => {
             let removed = auth::clear_token(&profile);
             print_json(&json!({"ok": true, "removed": removed, "profile": profile}));
@@ -48,7 +53,7 @@ fn main() {
         }
         "mcp" => mcp::run(&profile, port),
         "approve" => {
-            let Some(t) = args.get("token").and_then(Value::as_str) else {
+            let Some(t) = positionals.first().map(String::as_str) else {
                 fail("usage: dc approve <token>", 2);
             };
             let req = json!({"op": "approve", "args": {"token": t}, "profile": profile});
@@ -58,14 +63,26 @@ fn main() {
             }
         }
         op => {
-            if catalogue::find(op).is_none() {
+            let Some(def) = catalogue::find(op) else {
                 fail(&format!("unknown operation `{op}`; run `dc help`"), 2);
-            }
+            };
             let mut req_args = args.clone();
-            if let Some(t) = token {
-                req_args.insert("_token".into(), json!(t));
+            // Positional arguments fill parameters in declaration order.
+            for (value, param) in positionals.iter().zip(def.params.iter()) {
+                if !req_args.contains_key(param.name) {
+                    let v = if value == "true" {
+                        json!(true)
+                    } else if value == "false" {
+                        json!(false)
+                    } else if let Ok(n) = value.parse::<i64>() {
+                        json!(n)
+                    } else {
+                        json!(value)
+                    };
+                    req_args.insert(param.name.to_string(), v);
+                }
             }
-            let req = json!({"op": op, "args": req_args, "profile": profile});
+            let req = json!({"op": op, "args": req_args, "profile": profile, "token": token});
             match call_daemon(&profile, port, &req) {
                 Ok(v) => {
                     print_json(&v);
@@ -79,13 +96,14 @@ fn main() {
     }
 }
 
-type Parsed = (String, u16, Option<String>, Map<String, Value>);
+type Parsed = (String, u16, Option<String>, Map<String, Value>, Vec<String>);
 
 fn parse_common(rest: &[String]) -> Result<Parsed, String> {
     let mut profile = config::DEFAULT_PROFILE.to_string();
     let mut port: Option<u16> = None;
     let mut token: Option<String> = None;
     let mut args = Map::new();
+    let mut positionals: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         let a = &rest[i];
@@ -126,13 +144,12 @@ fn parse_common(rest: &[String]) -> Result<Parsed, String> {
                 }
             }
         } else {
-            // positional: first positional is the token for `dc approve <token>`
-            args.insert("token".into(), json!(a));
+            positionals.push(a.clone());
         }
         i += 1;
     }
     let cfg = config::Config::load(&profile);
-    Ok((profile, port.unwrap_or(cfg.port), token, args))
+    Ok((profile, port.unwrap_or(cfg.port), token, args, positionals))
 }
 
 fn call_daemon(profile: &str, port: u16, req: &Value) -> Result<Value, String> {
@@ -251,17 +268,19 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (profile, _port, _token, args) = parse_common(&rest).unwrap();
+        let (profile, _port, _token, args, positionals) = parse_common(&rest).unwrap();
         assert_eq!(profile, "work");
         assert_eq!(args["channel"], "general");
         assert_eq!(args["limit"], 5);
         assert_eq!(args["execute"], true);
+        assert!(positionals.is_empty());
     }
 
     #[test]
-    fn positional_becomes_token() {
-        let rest: Vec<String> = vec!["abc123".to_string()];
-        let (_p, _port, _tok, args) = parse_common(&rest).unwrap();
-        assert_eq!(args["token"], "abc123");
+    fn positionals_are_collected() {
+        let rest: Vec<String> = vec!["random".to_string(), "hello".to_string()];
+        let (_p, _port, _tok, args, positionals) = parse_common(&rest).unwrap();
+        assert!(args.is_empty());
+        assert_eq!(positionals, vec!["random", "hello"]);
     }
 }
