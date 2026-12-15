@@ -182,7 +182,6 @@ pub fn schema(op: &Operation) -> serde_json::Value {
     if op.effect != Effect::Read {
         props.insert("execute".into(), json!({ "type": "boolean", "description": "perform the write instead of previewing it" }));
         props.insert("confirm".into(), json!({ "type": "string", "description": "token returned by the preview" }));
-        props.insert("approved".into(), json!({ "type": "boolean", "description": "operator approval token was granted" }));
     }
     let required: Vec<&str> = op.params.iter().filter(|p| p.required).map(|p| p.name).collect();
     json!({ "type": "object", "properties": props, "required": required })

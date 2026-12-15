@@ -47,7 +47,10 @@ pub struct Discord {
 
 impl Discord {
     pub fn new(token: Token) -> Discord {
-        let base = std::env::var("DC_API_BASE").unwrap_or_else(|_| API.to_string());
+        let base = std::env::var("DC_API_BASE")
+            .ok()
+            .filter(|b| is_loopback_url(b))
+            .unwrap_or_else(|| API.to_string());
         Discord {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
@@ -58,6 +61,10 @@ impl Discord {
             token,
             base,
         }
+    }
+
+    pub fn token(&self) -> &Token {
+        &self.token
     }
 
     pub fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, DcError> {
@@ -194,6 +201,12 @@ impl Discord {
                     }
                 }
                 Err(e) => {
+                    if method != "GET" {
+                        return Err(DcError::new(
+                            "unknown_outcome",
+                            format!("network error during {method} {path}; the write may or may not have landed: {e}"),
+                        ));
+                    }
                     if attempt >= 3 {
                         return Err(DcError::new("network", format!("network: {e}")));
                     }
@@ -232,6 +245,18 @@ fn captcha_blocked(code: u16, method: &str, path: &str, body: &str) -> Option<St
     Some(format!(
         "captcha required ({code} on {method} {path}) — complete the challenge in the browser page, then retry"
     ))
+}
+
+/// Only loopback overrides are honoured so the token cannot be sent to another host.
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .or_else(|| url.strip_prefix("ws://"))
+        .or_else(|| url.strip_prefix("wss://"));
+    let Some(rest) = rest else { return false };
+    let host = rest.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
 }
 
 pub fn truncate(s: &str, n: usize) -> String {

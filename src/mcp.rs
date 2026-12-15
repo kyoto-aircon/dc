@@ -99,7 +99,7 @@ impl ServerHandler for McpServer {
         let port = self.port;
         let op = op.to_string();
         let joined = tokio::task::spawn_blocking(move || {
-            let req = json!({"op": op, "args": args, "profile": profile});
+            let req = json!({"op": op, "args": args, "profile": profile, "secret": daemon::secret(&profile)});
             match daemon::request(port, &req) {
                 Ok(v) => Ok(v),
                 Err(e) => {

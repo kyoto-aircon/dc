@@ -15,3 +15,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # phase 4: decode/resize/encode for profile avatar/banner data URIs (first heavyweight dep)
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 serde = { version = "1.0.230", features = ["derive"] }
+keyring = "4.2.0"

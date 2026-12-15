@@ -21,6 +21,7 @@ pub struct GatewayState {
     pub seq: Option<u64>,
     pub events: Vec<Value>,
     pub gap: bool,
+    pub gap_floor: u128,
     pub last_error: Option<String>,
     pub session: Option<String>,
 }
@@ -39,11 +40,13 @@ impl Gateway {
                     let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
                     g.connected = false;
                     g.gap = true;
+                    g.gap_floor = g.gap_floor.max(last_event_id(&g.events));
                 }
                 Err(e) => {
                     let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
                     g.connected = false;
                     g.gap = true;
+                    g.gap_floor = g.gap_floor.max(last_event_id(&g.events));
                     g.last_error = Some(e);
                 }
             }
@@ -55,7 +58,10 @@ impl Gateway {
 
 fn gateway_once(token: &auth::Token, state: &Arc<Mutex<GatewayState>>) -> Result<(), String> {
     use tungstenite::Message;
-    let url = std::env::var("DC_GATEWAY_URL").unwrap_or_else(|_| GATEWAY_URL.to_string());
+    let url = std::env::var("DC_GATEWAY_URL")
+        .ok()
+        .filter(|u| crate::discord::is_loopback_url(u))
+        .unwrap_or_else(|| GATEWAY_URL.to_string());
     let (mut ws, _) = tungstenite::connect(&url).map_err(|e| format!("gateway connect: {e}"))?;
     match ws.get_mut() {
         tungstenite::stream::MaybeTlsStream::Plain(s) => {
@@ -89,17 +95,27 @@ fn gateway_once(token: &auth::Token, state: &Arc<Mutex<GatewayState>>) -> Result
                         if let Some(ms) = v.pointer("/d/heartbeat_interval").and_then(Value::as_u64) {
                             heartbeat = Duration::from_millis(ms);
                         }
-                        let identify = json!({
-                            "op": 2,
-                            "d": {
-                                "token": token.expose(),
-                                "capabilities": 30717,
-                                "properties": {"os": "Windows", "browser": "Chrome", "device": "dc"},
-                                "compress": false
-                            }
-                        });
-                        ws.send(Message::Text(identify.to_string().into()))
-                            .map_err(|e| format!("identify: {e}"))?;
+                        let (session, seq) = {
+                            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                            (g.session.clone(), g.seq)
+                        };
+                        let payload = match (session, seq) {
+                            (Some(session_id), Some(seq)) => json!({
+                                "op": 6,
+                                "d": {"token": token.expose(), "session_id": session_id, "seq": seq}
+                            }),
+                            _ => json!({
+                                "op": 2,
+                                "d": {
+                                    "token": token.expose(),
+                                    "capabilities": 30717,
+                                    "properties": {"os": "Windows", "browser": "Chrome", "device": "dc"},
+                                    "compress": false
+                                }
+                            }),
+                        };
+                        ws.send(Message::Text(payload.to_string().into()))
+                            .map_err(|e| format!("identify/resume: {e}"))?;
                     }
                     Some(1) => {
                         let seq = state.lock().unwrap_or_else(|e| e.into_inner()).seq;
@@ -114,6 +130,9 @@ fn gateway_once(token: &auth::Token, state: &Arc<Mutex<GatewayState>>) -> Result
                             g.connected = true;
                             g.session = v.pointer("/d/session_id").and_then(Value::as_str).map(str::to_string);
                         }
+                        if t == "RESUMED" {
+                            state.lock().unwrap_or_else(|e| e.into_inner()).connected = true;
+                        }
                         if matches!(t, "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "THREAD_CREATE") {
                             if let Some(d) = v.get("d") {
                                 let ev = json!({
@@ -126,8 +145,10 @@ fn gateway_once(token: &auth::Token, state: &Arc<Mutex<GatewayState>>) -> Result
                                 });
                                 let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                                 if g.events.len() >= MAX_EVENTS {
-                                    g.events.remove(0);
+                                    let removed = g.events.remove(0);
+                                    let rid = removed.get("id").and_then(Value::as_str).and_then(|s| s.parse::<u128>().ok()).unwrap_or(0);
                                     g.gap = true;
+                                    g.gap_floor = g.gap_floor.max(rid);
                                 }
                                 g.events.push(ev);
                             }
@@ -154,6 +175,14 @@ fn gateway_once(token: &auth::Token, state: &Arc<Mutex<GatewayState>>) -> Result
     }
 }
 
+fn last_event_id(events: &[Value]) -> u128 {
+    events
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str).and_then(|s| s.parse::<u128>().ok()))
+        .max()
+        .unwrap_or(0)
+}
+
 impl Watcher for Gateway {
     fn wait(&self, channel: &str, since: Option<&str>, timeout: u64) -> Result<Value, DcError> {
         let since_num: u128 = since.and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -165,19 +194,26 @@ impl Watcher for Gateway {
                     .events
                     .iter()
                     .filter(|e| {
-                        e.get("channel_id").and_then(Value::as_str) == Some(channel)
-                            && e.get("id")
-                                .and_then(Value::as_str)
-                                .and_then(|s| s.parse::<u128>().ok())
-                                .map(|n| n > since_num)
-                                .unwrap_or(false)
+                        if e.get("channel_id").and_then(Value::as_str) != Some(channel) {
+                            return false;
+                        }
+                        let Some(id) = e.get("id").and_then(Value::as_str).and_then(|s| s.parse::<u128>().ok()) else {
+                            return false;
+                        };
+                        let is_create = e.get("type").and_then(Value::as_str) == Some("MESSAGE_CREATE");
+                        if is_create {
+                            id > since_num
+                        } else {
+                            id >= since_num
+                        }
                     })
                     .cloned()
                     .collect();
+                let gap = since_num < g.gap_floor;
                 if !msgs.is_empty() {
                     return Ok(json!({
                         "messages": msgs,
-                        "gap": g.gap,
+                        "gap": gap,
                         "connected": g.connected,
                         "timed_out": false
                     }));
@@ -185,7 +221,7 @@ impl Watcher for Gateway {
                 if Instant::now() >= deadline {
                     return Ok(json!({
                         "messages": [],
-                        "gap": g.gap,
+                        "gap": gap,
                         "connected": g.connected,
                         "timed_out": true
                     }));
@@ -200,6 +236,7 @@ impl Watcher for Gateway {
         json!({
             "connected": g.connected,
             "gap": g.gap,
+            "gap_floor": g.gap_floor.to_string(),
             "buffered_events": g.events.len(),
             "last_error": g.last_error,
         })
@@ -210,19 +247,44 @@ struct Daemon {
     discord: Discord,
     config: Config,
     pending: HashMap<String, Pending>,
-    actor: Option<Value>,
+    actors: HashMap<String, Value>,
     gateway: Arc<Gateway>,
+}
+
+fn token_key(token: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Per-profile loopback secret; created on first use.
+pub fn secret(profile: &str) -> String {
+    let path = crate::config::profile_dir(profile).join("daemon.secret");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let s = format!("{:016x}{:016x}", std::process::id() as u64, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, &s);
+    s
 }
 
 pub fn serve(profile: &str, port: u16) -> Result<(), String> {
     let token = auth::resolve_token(None, profile)?;
     let config = Config::load(profile);
     let gateway = Gateway::start(token.clone());
+    let _ = secret(profile);
     let daemon = Arc::new(Mutex::new(Daemon {
         discord: Discord::new(token),
         config,
         pending: HashMap::new(),
-        actor: None,
+        actors: HashMap::new(),
         gateway,
     }));
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind {port}: {e}"))?;
@@ -258,22 +320,31 @@ fn handle(mut stream: TcpStream, daemon: Arc<Mutex<Daemon>>) {
     let override_token = req.get("token").and_then(Value::as_str).map(auth::Token::new);
     let reply = {
         let mut d = daemon.lock().unwrap_or_else(|e| e.into_inner());
-        let Daemon { discord, config, pending, actor, gateway } = &mut *d;
+        let expected = secret(&d.config.profile);
+        if req.get("secret").and_then(Value::as_str) != Some(expected.as_str()) {
+            let _ = writeln!(stream, "{}", json!({"ok": false, "error": {"code": "unauthorized", "message": "daemon secret mismatch"}}));
+            let _ = stream.flush();
+            return;
+        }
+        let Daemon { discord, config, pending, actors, gateway } = &mut *d;
         let override_discord = override_token.map(Discord::new);
         let discord = override_discord.as_ref().unwrap_or(discord);
+        let key = token_key(discord.token().expose());
         let mut ctx = Ctx {
             discord,
             config,
             pending,
             watcher: Some(gateway.as_ref()),
-            actor: actor.clone(),
+            actor: actors.get(&key).cloned(),
         };
         let res = if op == "approve" {
             ctx.approve(args.get("token").and_then(Value::as_str).unwrap_or(""))
         } else {
             ctx.dispatch(op, &args)
         };
-        *actor = ctx.actor.clone();
+        if let Some(a) = ctx.actor.clone() {
+            actors.insert(key, a);
+        }
         match res {
             Ok(v) => json!({"ok": true, "result": v}),
             Err(e) => e.to_json(),
@@ -317,8 +388,8 @@ pub fn spawn(profile: &str, port: u16) -> Result<(), String> {
     Err("daemon did not start".into())
 }
 
-pub fn stop(port: u16) -> bool {
-    request(port, &json!({"stop": true})).is_ok()
+pub fn stop(profile: &str, port: u16) -> bool {
+    request(port, &json!({"stop": true, "secret": secret(profile)})).is_ok()
 }
 
 #[cfg(test)]
@@ -334,7 +405,7 @@ mod tests {
 
     #[test]
     fn wait_reports_gap_and_timeout() {
-        let gw = Gateway { state: Arc::new(Mutex::new(GatewayState { gap: true, ..Default::default() })) };
+        let gw = Gateway { state: Arc::new(Mutex::new(GatewayState { gap: true, gap_floor: 5, ..Default::default() })) };
         let v = gw.wait("c1", Some("0"), 1).unwrap();
         assert_eq!(v["messages"].as_array().unwrap().len(), 0);
         assert_eq!(v["gap"], true);

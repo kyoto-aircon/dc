@@ -33,11 +33,21 @@ pub fn token_path(profile: &str) -> PathBuf {
     config::profile_dir(profile).join("token")
 }
 
+const KEYRING_SERVICE: &str = "dc-v2";
+
 pub fn store_token(profile: &str, token: &str) -> Result<(), String> {
+    let token = token.trim();
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile) {
+        if entry.set_password(token).is_ok() {
+            let _ = std::fs::remove_file(token_path(profile));
+            return Ok(());
+        }
+    }
+    // Fallback for headless environments without an OS credential store.
     let dir = config::profile_dir(profile);
     std::fs::create_dir_all(&dir).map_err(|e| format!("credential dir: {e}"))?;
     let path = token_path(profile);
-    std::fs::write(&path, token.trim()).map_err(|e| format!("credential write: {e}"))?;
+    std::fs::write(&path, token).map_err(|e| format!("credential write: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -47,10 +57,27 @@ pub fn store_token(profile: &str, token: &str) -> Result<(), String> {
 }
 
 pub fn clear_token(profile: &str) -> bool {
-    std::fs::remove_file(token_path(profile)).is_ok()
+    let mut removed = false;
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile) {
+        if entry.delete_credential().is_ok() {
+            removed = true;
+        }
+    }
+    if std::fs::remove_file(token_path(profile)).is_ok() {
+        removed = true;
+    }
+    removed
 }
 
 pub fn stored_token(profile: &str) -> Option<String> {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, profile) {
+        if let Ok(pw) = entry.get_password() {
+            let pw = pw.trim().to_string();
+            if !pw.is_empty() {
+                return Some(pw);
+            }
+        }
+    }
     std::fs::read_to_string(token_path(profile))
         .ok()
         .map(|s| s.trim().to_string())

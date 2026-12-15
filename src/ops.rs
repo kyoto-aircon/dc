@@ -20,6 +20,8 @@ pub struct Pending {
     pub method: String,
     pub path: String,
     pub body: Option<Value>,
+    pub raw_hash: String,
+    pub actor_id: String,
     pub expires: u64,
     pub approved: bool,
     pub destructive: bool,
@@ -43,6 +45,29 @@ struct Plan {
 
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn needs_approval(op: &str, def: &catalogue::Operation, args: &Value) -> bool {
+    if def.effect == Effect::Destructive {
+        return true;
+    }
+    if matches!(op, "role_add" | "role_remove" | "role_create" | "role_edit" | "member_edit" | "nick") {
+        return true;
+    }
+    if matches!(op, "send" | "reply" | "edit" | "forum_post") {
+        let text = s(args, "text").or_else(|| s(args, "body")).unwrap_or_default();
+        if text.contains("@everyone") || text.contains("@here") || text.matches("<@").count() > 5 {
+            return true;
+        }
+    }
+    false
 }
 
 fn hash_token(parts: &[&str]) -> String {
@@ -270,7 +295,12 @@ impl<'a> Ctx<'a> {
                 let target = json!({"kind": "channel", "id": c.id, "label": c.label});
                 if let Some(path) = s(args, "attachment") {
                     let (name, bytes) = read_file(&path)?;
-                    let (ct, body) = multipart(&[("payload_json", &json!({"content": text}).to_string())], Some(("files[0]", &name, &bytes)));
+                    let mut payload = Map::new();
+                    payload.insert("content".into(), json!(text));
+                    if let Some(mid) = s(args, "reply_to") {
+                        payload.insert("message_reference".into(), json!({"message_id": mid, "channel_id": c.id}));
+                    }
+                    let (ct, body) = multipart(&[("payload_json", &Value::Object(payload).to_string())], Some(("files[0]", &name, &bytes)));
                     Plan { method: "POST".into(), path: format!("/channels/{}/messages", c.id), body: None, target, raw: Some((ct, body)) }
                 } else {
                     let mut body = Map::new();
@@ -349,7 +379,7 @@ impl<'a> Ctx<'a> {
             "forum_posts" => {
                 let c = r.resolve_channel(&req_s(args, "channel")?, None)?;
                 let limit = i(args, "limit").unwrap_or(25).clamp(1, 100);
-                Plan { method: "GET".into(), path: format!("/channels/{}/threads/archived/public?limit={limit}", c.id), body: None, target: json!({"kind": "channel", "id": c.id, "label": c.label}), raw: None }
+                Plan { method: "GET".into(), path: format!("/channels/{}/threads/active?limit={limit}", c.id), body: None, target: json!({"kind": "channel", "id": c.id, "label": c.label}), raw: None }
             }
             "forum_post" => {
                 let c = r.resolve_channel(&req_s(args, "channel")?, None)?;
@@ -433,8 +463,28 @@ impl<'a> Ctx<'a> {
             }
             "unban" => {
                 let g = r.resolve_guild(&req_s(args, "guild")?)?;
-                let u = r.resolve_user(&req_s(args, "user")?, Some(&g.id))?;
-                Plan { method: "DELETE".into(), path: format!("/guilds/{}/bans/{}", g.id, u.id), body: None, target: json!({"kind": "user", "id": u.id, "label": u.label, "guild": g.id}), raw: None }
+                let q = req_s(args, "user")?;
+                let uid = if q.chars().all(|c| c.is_ascii_digit()) && !q.is_empty() {
+                    q
+                } else {
+                    let bans = self.discord.request("GET", &format!("/guilds/{}/bans", g.id), None)?;
+                    let cands: Vec<(String, String)> = bans
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|b| {
+                                    let u = b.get("user")?;
+                                    Some((
+                                        u.get("id")?.as_str()?.to_string(),
+                                        u.get("username")?.as_str()?.to_string(),
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    crate::resolve::pick(&cands, &q, "user")?.id
+                };
+                Plan { method: "DELETE".into(), path: format!("/guilds/{}/bans/{uid}", g.id), body: None, target: json!({"kind": "user", "id": uid, "guild": g.id}), raw: None }
             }
             "bans" => {
                 let g = r.resolve_guild(&req_s(args, "guild")?)?;
@@ -632,10 +682,15 @@ impl<'a> Ctx<'a> {
         // write policy
         let actor_id = self.actor()?.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let body_str = plan.body.as_ref().map(|b| b.to_string()).unwrap_or_default();
+        let raw_hash = plan
+            .raw
+            .as_ref()
+            .map(|(_, bytes)| hash_token(&[&format!("{}:{}", bytes.len(), hash_bytes(bytes))]))
+            .unwrap_or_default();
         let execute = b(args, "execute");
         if !execute {
             let expires = now_secs() + 300;
-            let token = hash_token(&[&actor_id, op, &plan.method, &plan.path, &body_str, &expires.to_string()]);
+            let token = hash_token(&[&actor_id, op, &plan.method, &plan.path, &body_str, &raw_hash, &expires.to_string()]);
             self.pending.insert(
                 token.clone(),
                 Pending {
@@ -643,9 +698,11 @@ impl<'a> Ctx<'a> {
                     method: plan.method.clone(),
                     path: plan.path.clone(),
                     body: plan.body.clone(),
+                    raw_hash: raw_hash.clone(),
+                    actor_id: actor_id.clone(),
                     expires,
                     approved: false,
-                    destructive: def.effect == Effect::Destructive,
+                    destructive: needs_approval(op, def, args),
                 },
             );
             return Ok(json!({
@@ -667,10 +724,13 @@ impl<'a> Ctx<'a> {
             self.pending.remove(&confirm);
             return Err(DcError::new("confirm_mismatch", "confirm token expired; preview again"));
         }
-        if p.op != op || p.path != plan.path || p.method != plan.method || p.body != plan.body {
+        if p.op != op || p.path != plan.path || p.method != plan.method || p.body != plan.body || p.raw_hash != raw_hash {
             return Err(DcError::new("confirm_mismatch", "confirm token was issued for a different request"));
         }
-        if p.destructive && self.config.approval == Approval::Destructive && !p.approved && !b(args, "approved") {
+        if p.actor_id != actor_id {
+            return Err(DcError::new("confirm_mismatch", "confirm token was issued for a different actor"));
+        }
+        if p.destructive && self.config.approval == Approval::Destructive && !p.approved {
             return Ok(json!({
                 "ok": true,
                 "approval_required": confirm,

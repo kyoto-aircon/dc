@@ -45,7 +45,7 @@ Status: **implemented** = handler exists and is covered by unit tests or the moc
 | stickers | read | `GET /guilds/{id}/stickers` |
 | invites / invite_create / invite_delete | read/write/destructive | `/channels/{id}/invites`, `/invites/{code}` |
 | events / event_create / event_delete | read/write/destructive | `/guilds/{id}/scheduled-events` |
-| voice_states | read | `GET /guilds/{id}/voice-states` (REST surface; gateway is authoritative) |
+| voice_states | read | `GET /guilds/{id}/voice-states/@me` (own voice state; gateway is authoritative for others) |
 | webhooks / webhook_create / webhook_delete | read/write/destructive | `/channels/{id}/webhooks`, `/webhooks/{id}` |
 | watch | read | Gateway `MESSAGE_CREATE`/`UPDATE`/`DELETE` buffer with gap reporting |
 | gateway | read | local gateway status |

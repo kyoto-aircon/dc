@@ -217,6 +217,7 @@ impl<'a> Resolver<'a> {
         // so ambiguity across servers is visible.
         let guilds = self.discord.request("GET", "/users/@me/guilds?limit=200", None)?;
         let mut all: Vec<(String, String)> = Vec::new();
+        let mut guild_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for g in guilds.as_array().into_iter().flatten() {
             let gid = g.get("id").and_then(Value::as_str).unwrap_or("");
             let gname = g.get("name").and_then(Value::as_str).unwrap_or(gid);
@@ -230,21 +231,12 @@ impl<'a> Resolver<'a> {
                     c.get("name").and_then(Value::as_str),
                 ) {
                     all.push((id.to_string(), format!("{gname} #{name}")));
+                    guild_of.insert(id.to_string(), gid.to_string());
                 }
             }
         }
         let mut r = pick(&all, q, "channel")?;
-        if let Some(g) = r.label.split(" #").next() {
-            if let Some(gid) = guilds
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|x| x.get("name").and_then(Value::as_str) == Some(g))
-                .and_then(|x| x.get("id").and_then(Value::as_str))
-            {
-                r.guild = Some(gid.to_string());
-            }
-        }
+        r.guild = guild_of.get(&r.id).cloned();
         Ok(r)
     }
 
@@ -260,7 +252,7 @@ impl<'a> Resolver<'a> {
             let guild = self.resolve_guild(gq)?;
             let members = self
                 .discord
-                .request("GET", &format!("/guilds/{}/members?limit=100&query={}", guild.id, urlenc(q)), None)?;
+                .request("GET", &format!("/guilds/{}/members/search?limit=100&query={}", guild.id, urlenc(q)), None)?;
             let cands: Vec<(String, String)> = members
                 .as_array()
                 .map(|a| {

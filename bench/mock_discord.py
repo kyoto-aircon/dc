@@ -76,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, GUILD)
         if p == "/api/v9/guilds/g1/channels":
             return self._send(200, CHANNELS)
-        if p == "/api/v9/guilds/g1/members":
+        if p == "/api/v9/guilds/g1/members" or p == "/api/v9/guilds/g1/members/search":
             return self._send(200, MEMBERS)
         if p == "/api/v9/guilds/g1/roles":
             return self._send(200, ROLES)

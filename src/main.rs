@@ -48,7 +48,7 @@ fn main() {
             }
         }
         "stop" => {
-            let stopped = daemon::stop(port);
+            let stopped = daemon::stop(&profile, port);
             print_json(&json!({"ok": true, "stopped": stopped}));
         }
         "mcp" => mcp::run(&profile, port),
@@ -153,6 +153,9 @@ fn parse_common(rest: &[String]) -> Result<Parsed, String> {
 }
 
 fn call_daemon(profile: &str, port: u16, req: &Value) -> Result<Value, String> {
+    let mut req = req.clone();
+    req["secret"] = json!(daemon::secret(profile));
+    let req = &req;
     match daemon::request(port, req) {
         Ok(v) => Ok(v),
         Err(e) if e.contains("unreachable") => {
