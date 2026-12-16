@@ -110,14 +110,44 @@ jobs:
             -H "Content-Type: application/octet-stream" \
             --data-binary @dist/dc-windows-x86_64.exe \
             "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/packages/generic/dc/${ver}/dc.exe"
-      - name: bump version.txt in the bucket repo
+      - name: bump version.txt and bucket/dc.json in the bucket repo
         if: env.GITLAB_BUCKET_TOKEN != ''
         shell: bash
         run: |
           ver="${GITHUB_REF_NAME#v}"
+          hash="$(sha256sum dist/dc-windows-x86_64.exe | awk '{print $1}')"
+          curl -sS --fail-with-body \
+            -H "PRIVATE-TOKEN: $GITLAB_BUCKET_TOKEN" \
+            "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/repository/files/bucket%2Fdc.json/raw?ref=main" \
+            -o dc.json
+          VER="$ver" HASH="$hash" python3 - <<'PY'
+          import json, os
+          with open("dc.json") as f:
+              m = json.load(f)
+          ver = os.environ["VER"]
+          m["version"] = ver
+          m["architecture"]["64bit"]["url"] = (
+              "https://gitlab.com/api/v4/projects/"
+              + os.environ["SCOOP_PROJECT"]
+              + f"/packages/generic/dc/{ver}/dc.exe"
+          )
+          m["architecture"]["64bit"]["hash"] = "sha256:" + os.environ["HASH"]
+          content = json.dumps(m, indent=2) + "\n"
+          with open("dc.json", "w") as f:
+              f.write(content)
+          with open("payload.json", "w") as f:
+              json.dump({
+                  "branch": "main",
+                  "commit_message": f"dc {ver}",
+                  "actions": [
+                      {"action": "update", "file_path": "version.txt", "content": ver + "\n"},
+                      {"action": "update", "file_path": "bucket/dc.json", "content": content},
+                  ],
+              }, f)
+          PY
           curl -sS --fail-with-body -X POST \
             -w '\nhttp %{http_code}\n' \
             -H "PRIVATE-TOKEN: $GITLAB_BUCKET_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"branch\":\"main\",\"commit_message\":\"dc ${ver}\",\"actions\":[{\"action\":\"update\",\"file_path\":\"version.txt\",\"content\":\"${ver}\\n\"}]}" \
+            --data-binary @payload.json \
             "https://gitlab.com/api/v4/projects/${SCOOP_PROJECT}/repository/commits"
