@@ -24,6 +24,10 @@ metadata:
 
 Every target argument accepts a numeric id, a Discord link, a name, or a local alias. Names are matched exact-first, then substring. If more than one matches, the call fails with `ambiguous_target` and a candidate list — choose one, do not guess. A stale alias fails with `stale_alias`.
 
+## DMs
+
+`dms` lists existing DM channels. `dm_open --user <id|name|alias>` opens or reuses a DM channel and returns its channel id; use that id with `send`/`read`. Writes preview by default like every other write.
+
 ## Reads
 
 `read`, `message`, `search`, `pins`, `members`, `roles`, `channels`, `guilds`, `dms`, `threads`, `forum_posts`, `audit`, `invites`, `events`, `emojis`, `webhooks`, `bans`, `voice_states`, `gateway`, `doctor`.

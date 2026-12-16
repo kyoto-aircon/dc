@@ -17,6 +17,7 @@ Status: **implemented** = handler exists and is covered by unit tests or the moc
 | channel_edit | write | `PATCH /channels/{id}` |
 | channel_delete | destructive | `DELETE /channels/{id}` |
 | dms | read | `GET /users/@me/channels` |
+| dm_open | write | `POST /users/@me/channels` with `recipient_id` |
 | resolve | read | local resolver over ids, links, names, aliases |
 | read | read | `GET /channels/{id}/messages` |
 | message | read | `GET /channels/{id}/messages/{id}` |
@@ -65,4 +66,4 @@ Status: **implemented** = handler exists and is covered by unit tests or the moc
 ## Verification
 
 - `cargo test` — unit tests for catalogue, config, auth, resolver, ops helpers, limiter, gateway buffer, MCP tool generation.
-- `bench/run_benchmark.py` against `bench/mock_discord.py` — 10 cold-start tasks × 3 runs through real MCP stdio; last run: 30/30.
+- `bench/run_benchmark.py` against `bench/mock_discord.py` — 11 cold-start tasks × 3 runs through real MCP stdio; last run: 33/33.

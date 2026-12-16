@@ -16,6 +16,7 @@ dc setup --token <user-token>     # stores it under the dc-v2 profile dir and ve
 dc doctor                         # token, identity, config
 dc help                           # every operation, grouped
 dc help send                      # arguments for one operation
+dc dm_open bob                    # open or reuse a DM channel (preview → execute)
 dc read random                    # resolve by name, id, link or alias
 dc send random "hello"            # preview → returns confirm token
 dc send random "hello" --execute --confirm <token>

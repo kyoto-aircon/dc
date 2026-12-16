@@ -35,6 +35,7 @@ GUILD = {"id": "g1", "name": "Test Guild"}
 MEMBERS = [
     {"user": {"id": "u1", "username": "me", "global_name": "Me"}, "nick": None},
     {"user": {"id": "u2", "username": "alice", "global_name": "Alice"}, "nick": "Alice"},
+    {"user": {"id": "u3", "username": "bob", "global_name": "Bob"}, "nick": "Bob"},
 ]
 ROLES = [{"id": "r1", "name": "Mods"}, {"id": "r2", "name": "Members"}]
 
@@ -118,6 +119,10 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         p = u.path
         body = self._body()
+        if p == "/api/v9/users/@me/channels":
+            with LOCK:
+                STATE["writes"].append({"method": "POST", "path": p, "body": body})
+            return self._send(200, {"id": "dm2", "type": 1, "recipients": [{"id": "u3", "username": "bob", "global_name": "Bob"}]})
         if p == "/__reset":
             with LOCK:
                 STATE["writes"] = []

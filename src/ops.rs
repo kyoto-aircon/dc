@@ -269,6 +269,16 @@ impl<'a> Ctx<'a> {
                 let limit = i(args, "limit").unwrap_or(50).clamp(1, 200);
                 Plan { method: "GET".into(), path: format!("/users/@me/channels?limit={limit}"), body: None, target: json!({"kind": "dms"}), raw: None }
             }
+            "dm_open" => {
+                let u = r.resolve_user(&req_s(args, "user")?, None)?;
+                Plan {
+                    method: "POST".into(),
+                    path: "/users/@me/channels".into(),
+                    body: Some(json!({"recipient_id": u.id})),
+                    target: json!({"kind": "user", "id": u.id, "label": u.label}),
+                    raw: None,
+                }
+            }
             "read" => {
                 let c = r.resolve_channel(&req_s(args, "channel")?, None)?;
                 let limit = i(args, "limit").unwrap_or(20).clamp(1, 100);

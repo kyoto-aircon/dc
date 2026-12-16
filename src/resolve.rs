@@ -296,7 +296,42 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        pick(&cands, q, "user")
+        match pick(&cands, q, "user") {
+            Ok(r) => return Ok(r),
+            Err(e) if e.code == "ambiguous_target" => return Err(e),
+            Err(_) => {}
+        }
+        // No existing DM: search members across servers.
+        let guilds = self.discord.request("GET", "/users/@me/guilds?limit=200", None)?;
+        let mut all: Vec<(String, String)> = Vec::new();
+        let mut guild_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for g in guilds.as_array().into_iter().flatten() {
+            let gid = g.get("id").and_then(Value::as_str).unwrap_or("");
+            let gname = g.get("name").and_then(Value::as_str).unwrap_or(gid);
+            if gid.is_empty() {
+                continue;
+            }
+            let members = self
+                .discord
+                .request("GET", &format!("/guilds/{gid}/members/search?limit=100&query={}", urlenc(q)), None)?;
+            for m in members.as_array().into_iter().flatten() {
+                if let Some(u) = m.get("user") {
+                    if let (Some(id), Some(name)) = (
+                        u.get("id").and_then(Value::as_str),
+                        m.get("nick")
+                            .and_then(Value::as_str)
+                            .or_else(|| u.get("global_name").and_then(Value::as_str))
+                            .or_else(|| u.get("username").and_then(Value::as_str)),
+                    ) {
+                        all.push((id.to_string(), format!("{gname} @{name}")));
+                        guild_of.insert(id.to_string(), gid.to_string());
+                    }
+                }
+            }
+        }
+        let mut r = pick(&all, q, "user")?;
+        r.guild = guild_of.get(&r.id).cloned();
+        Ok(r)
     }
 
     pub fn resolve_message(&self, query: &str) -> Result<Resolved, DcError> {

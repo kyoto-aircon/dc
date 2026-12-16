@@ -136,6 +136,11 @@ def main():
         r = m.tool("discord_read", {"channel": "chat"})
         return len(r.get("data", [])) > 0 and r.get("target", {}).get("id") == "c2", r
 
+    def t_dm_open(m):
+        p = m.tool("discord_dm_open", {"user": "bob"})
+        r = m.tool("discord_dm_open", {"user": "bob", "execute": True, "confirm": p.get("confirm")})
+        return r.get("executed") is True and r.get("data", {}).get("id") == "dm2", r
+
     def t_watch(m):
         r = m.tool("discord_watch", {"channel": "random", "since": "0", "timeout": 6})
         msgs = r.get("data", {}).get("messages", [])
@@ -144,7 +149,7 @@ def main():
     tasks = [
         ("me", t_me), ("guilds", t_guilds), ("ambiguous", t_ambiguous), ("read", t_read),
         ("send_preview", t_send_preview), ("send_execute", t_send_execute), ("reply", t_reply),
-        ("delete_approval", t_delete), ("alias", t_alias), ("watch", t_watch),
+        ("delete_approval", t_delete), ("alias", t_alias), ("dm_open", t_dm_open), ("watch", t_watch),
     ]
     passed = 0
     total = 0
